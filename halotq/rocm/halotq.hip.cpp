@@ -40,6 +40,20 @@ __device__ __forceinline__ int ByteSumCentered(u32 h) {
                                  -126, false);
 }
 
+// Exact bit-identical i32 -> f32 conversion for |sum| < 2^22 (HaloTQ g=128
+// max magnitude is 128 * 126 * 127 = 2,048,256 < 2^21): initializing iu8
+// WMMA accumulators at 0x4B400000 (1.5 * 2^23) replaces non-dual-issuing
+// v_cvt_f32_i32 with dual-issuable v_sub_f32.
+constexpr int kI32ToF32BiasBits = 0x4B400000;
+constexpr i32x8 kI32ToF32BiasVec = {
+    kI32ToF32BiasBits, kI32ToF32BiasBits, kI32ToF32BiasBits, kI32ToF32BiasBits,
+    kI32ToF32BiasBits, kI32ToF32BiasBits, kI32ToF32BiasBits, kI32ToF32BiasBits};
+
+__device__ __forceinline__ float BiasedI32ToF32(int biased) {
+#pragma clang fp reassociate(off) contract(off)
+  return __builtin_bit_cast(float, biased) - 12582912.0F;
+}
+
 __device__ __forceinline__ float Silu(float x) {
   return x / (1.0F + __builtin_amdgcn_exp2f(0x1.715476p+0f * -x));
 }
@@ -1121,8 +1135,8 @@ __global__ void __launch_bounds__(256, 2)
       const bool has1 = (t1 < live);
       const int xm0 = t0 * 16 + l16;
       const int xm1 = t1 * 16 + l16;
-      i32x8 c0 = {};
-      i32x8 c1 = {};
+      i32x8 c0 = kI32ToF32BiasVec;
+      i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const i32x4 b_vec =
@@ -1138,10 +1152,10 @@ __global__ void __launch_bounds__(256, 2)
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        acc[t0][e] = __builtin_fmaf(static_cast<float>(c0[e]),
+        acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
                                     s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
         if (has1) {
-          acc[t1][e] = __builtin_fmaf(static_cast<float>(c1[e]),
+          acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
                                       s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
         }
       }
@@ -1265,8 +1279,8 @@ __global__ void __launch_bounds__(512, 2)
       const bool has1 = (t1 < live);
       const int xm0 = t0 * 16 + l16;
       const int xm1 = t1 * 16 + l16;
-      i32x8 c0 = {};
-      i32x8 c1 = {};
+      i32x8 c0 = kI32ToF32BiasVec;
+      i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const i32x4 b_vec =
@@ -1282,10 +1296,10 @@ __global__ void __launch_bounds__(512, 2)
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        acc[t0][e] = __builtin_fmaf(static_cast<float>(c0[e]),
+        acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
                                     s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
         if (has1) {
-          acc[t1][e] = __builtin_fmaf(static_cast<float>(c1[e]),
+          acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
                                       s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
         }
       }
@@ -1773,8 +1787,8 @@ __global__ void __launch_bounds__(512, 2)
       const bool has1 = (t1 < live);
       const int xm0 = t0 * 16 + l16;
       const int xm1 = t1 * 16 + l16;
-      i32x8 c0 = {};
-      i32x8 c1 = {};
+      i32x8 c0 = kI32ToF32BiasVec;
+      i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const int sw_c = (ks ^ (l16 & 7)) * 4;
@@ -1793,10 +1807,10 @@ __global__ void __launch_bounds__(512, 2)
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        acc[t0][e] = __builtin_fmaf(static_cast<float>(c0[e]),
+        acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
                                     s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
         if (has1) {
-          acc[t1][e] = __builtin_fmaf(static_cast<float>(c1[e]),
+          acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
                                       s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
         }
       }
@@ -1968,8 +1982,8 @@ __global__ void __launch_bounds__(512, 2)
       const bool has1 = (t1 < live);
       const int xm0 = t0 * 16 + l16;
       const int xm1 = t1 * 16 + l16;
-      i32x8 c0 = {};
-      i32x8 c1 = {};
+      i32x8 c0 = kI32ToF32BiasVec;
+      i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const int sw_c = (ks ^ (l16 & 7)) * 4;
@@ -1988,10 +2002,10 @@ __global__ void __launch_bounds__(512, 2)
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        acc[t0][e] = __builtin_fmaf(static_cast<float>(c0[e]),
+        acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
                                     s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
         if (has1) {
-          acc[t1][e] = __builtin_fmaf(static_cast<float>(c1[e]),
+          acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
                                       s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
         }
       }
