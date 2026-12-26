@@ -540,7 +540,7 @@ __global__ void __launch_bounds__(kThreads)
   for (uint32_t j = 0; j < n; ++j) {
     const uint32_t row = blockIdx.x + list[j] * kShards;
     const float score = ExactLogit(w, x + (uint64_t)t * kCols, row, part);
-    if (threadIdx.x == 0 && isfinite(score)) {
+    if (threadIdx.x == 0 && isfinite(score) && !(score < threshold)) {
       const uint32_t dst = atomicAdd(&s->filter_count, 1u);
       if (dst < kMaxFilterCand)
         s->filter_cand[dst] = Shard{score, (int32_t)row};
