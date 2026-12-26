@@ -289,7 +289,9 @@ __device__ __forceinline__ u32 ExtractState3W(u32 d0, u32 d1, u32 d2) {
 }
 
 __device__ __forceinline__ void LdsBarrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
 template <int B>
