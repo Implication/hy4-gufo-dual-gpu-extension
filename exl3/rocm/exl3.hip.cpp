@@ -792,9 +792,11 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 constexpr int kGemmWaves = 8;   // 16-column blocks: 128 output columns
-constexpr int kFusedWaves = 8;  // 128 cols x 64 rows -> 17 KiB LDS -> 3 blks/CU
-constexpr int kGemmTiles = 4;   // fused: 64-row sub-tiles (2 per 128-row route)
-// Transformed-input and scratch GEMMs: 128 rows, 128 cols (135 VGPRs, 2 blks/CU).
+constexpr int kFusedWaves = 8;  // RT=4 fused: 128 cols x 64 rows -> 3 blks/CU
+constexpr int kFusedLargeWaves =
+    16;  // RT=8 fused (M>256): 256 cols x 128 rows -> no weight double-load
+constexpr int kGemmTiles = 4;  // 64-row sub-tiles for routed M<=256
+// Transformed-input and dense GEMMs: 128 rows, 128 cols (135 VGPRs, 2 blks/CU).
 constexpr int kTransformedTiles = 8;
 constexpr int kDownBlocks = 1;
 static_assert(kExl3GemmRows % (kGemmTiles * 16) == 0 &&
@@ -865,7 +867,7 @@ __device__ __forceinline__ void LdsBarrier() {
 /// dword exchanges the halves. D = Y^T: lane l holds column 2i + l/16 of
 /// the block, row l % 16 of the tile.
 template<int K, bool Fused, int W, int CB, int RT>
-__global__ void __launch_bounds__(W * 32, RT == 4 ? 3 : 2)
+__global__ void __launch_bounds__(W * 32, RT == 4 ? 3 : (W == 16 ? 1 : 2))
     Exl3GemmKernel(GemmArgs g) {
   constexpr int kBlocks = CB;  // column blocks per wave
   // 64 inputs per step keep the block within half the LDS, so two blocks
@@ -1063,7 +1065,10 @@ __global__ void __launch_bounds__(W * 32, RT == 4 ? 3 : 2)
   else
     load_stage(k_start);
   for (int k0 = k_start; k0 < k_end; k0 += kStep) {
-    LdsBarrier();
+    if constexpr (Fused && RT == 8)
+      __syncthreads();
+    else
+      LdsBarrier();
     if constexpr (Fused) {
       const __half2 s01 = *reinterpret_cast<const __half2*>(&raw_suh.x);
       const __half2 s23 = *reinterpret_cast<const __half2*>(&raw_suh.y);
@@ -1099,7 +1104,10 @@ __global__ void __launch_bounds__(W * 32, RT == 4 ? 3 : 2)
                                   (i % kParts) * 8) = staged[n];
       }
     }
-    LdsBarrier();
+    if constexpr (Fused && RT == 8)
+      __syncthreads();
+    else
+      LdsBarrier();
     if (k0 + kStep < k_end) {
       if constexpr (Fused)
         load_fused(k0 + kStep);
@@ -1932,94 +1940,195 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
     if (route.tiles == nullptr || out.x_half == nullptr)
       return false;
     const GemmArgs g{w, out.x_half, w.in, out, y, ldy, rows, route};
-    const dim3 grid((w.out + kGemmWaves * kDownBlocks * 16 - 1) /
-                        (kGemmWaves * kDownBlocks * 16),
-                    row_tiles *
-                        (kExl3TransformedGemmRows / (kGemmTiles * 16)));
-    const dim3 block(kGemmWaves * 32);
-    const dim3 fgrid((w.out + kFusedWaves * 16 - 1) / (kFusedWaves * 16),
-                     row_tiles * (kExl3GemmRows / (kGemmTiles * 16)));
-    const dim3 fblock(kFusedWaves * 32);
+    // For routed M <= 256 (<= 4096 slots, avg <= 32 rows/expert), 64-row RT=4
+    // sub-tiles rarely split an expert and unlock 3 blocks/CU (101-124 VGPRs).
+    // For larger chunks (e.g. M = 512, avg 64 rows/expert), use full 128-row
+    // RT=8 tiles so experts with 65..128 rows never double-load weights.
+    const bool use_rt4 = (rows <= 4096U);
     if (out.x_transformed) {
+      const dim3 block(kGemmWaves * 32);
+      const std::uint32_t gx = (w.out + kGemmWaves * kDownBlocks * 16 - 1) /
+                               (kGemmWaves * kDownBlocks * 16);
+      if (use_rt4) {
+        const dim3 grid(gx, row_tiles * (kExl3TransformedGemmRows /
+                                         (kGemmTiles * 16)));
+        switch (w.k) {
+          case 2:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 3:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 4:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 5:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 6:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 7:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 8:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          default:
+            return false;
+        }
+      } else {
+        const dim3 grid(gx, row_tiles);
+        switch (w.k) {
+          case 2:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 3:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 4:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 5:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 6:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 7:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 8:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          default:
+            return false;
+        }
+      }
+      return hipGetLastError() == hipSuccess;
+    }
+    if (use_rt4) {
+      const dim3 fgrid((w.out + kFusedWaves * 16 - 1) / (kFusedWaves * 16),
+                       row_tiles * (kExl3GemmRows / (kGemmTiles * 16)));
+      const dim3 fblock(kFusedWaves * 32);
       switch (w.k) {
         case 2:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<2, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 3:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<3, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 4:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<4, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 5:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<5, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 6:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<6, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 7:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<7, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 8:
           hipLaunchKernelGGL(
-              (Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks, kGemmTiles>),
-              grid, block, 0, stream, g);
+              (Exl3GemmKernel<8, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         default:
           return false;
       }
-      return hipGetLastError() == hipSuccess;
-    }
-    switch (w.k) {
-      case 2:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<2, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 3:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<3, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 4:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<4, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 5:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<5, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 6:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<6, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 7:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<7, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 8:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<8, true, kFusedWaves, 1, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      default:
-        return false;
+    } else {
+      const dim3 fgrid(
+          (w.out + kFusedLargeWaves * 16 - 1) / (kFusedLargeWaves * 16),
+          row_tiles);
+      const dim3 fblock(kFusedLargeWaves * 32);
+      switch (w.k) {
+        case 2:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<2, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 3:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<3, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 4:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<4, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 5:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<5, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 6:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<6, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 7:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<7, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 8:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<8, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        default:
+          return false;
+      }
     }
     return hipGetLastError() == hipSuccess;
   }
@@ -2037,13 +2146,13 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
   if (route.tiles == nullptr && out.gate == nullptr &&
       out.next_suh == nullptr && scratch.partial != nullptr) {
     const std::uint32_t bx = (w.out + 127U) / 128U;
+    const std::uint32_t total_xy = bx * row_tiles;
     const std::uint32_t in_chunks = w.in / 64U;
     std::uint32_t want = 1;
-    if (bx <= 24U && w.in >= 8192U) {
+    if (total_xy <= 24U && (w.in >= 8192U || total_xy <= 12U) &&
+        in_chunks >= 8U) {
       want = 4;
-    } else if (bx <= 12U && in_chunks >= 8U) {
-      want = 4;
-    } else if (bx <= 24U && in_chunks >= 8U) {
+    } else if (total_xy <= 48U && in_chunks >= 8U) {
       want = 2;
     }
     while (want > 1U &&
