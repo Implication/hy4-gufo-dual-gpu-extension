@@ -1821,8 +1821,10 @@ __global__ void __launch_bounds__(512, 2)
     }
     LdsBarrier();
 
-    const int slot = s_slot[t * 16 + wave];
+    const int local_r = t * 16 + wave;
+    const int slot = s_slot[local_r];
     if (slot >= 0) {
+      const int b_row = m_start + local_r;
       const float rw = route_w ? route_w[slot] : 1.0F;
       const float4 g4 =
           *reinterpret_cast<const float4*>(&smem.epi.g[wave][lane << 2]);
@@ -1838,14 +1840,14 @@ __global__ void __launch_bounds__(512, 2)
       float v[4] = {act(g4.x, u4.x), act(g4.y, u4.y), act(g4.z, u4.z),
                     act(g4.w, u4.w)};
       Wht128WaveQuant(
-          v, out_xq + static_cast<std::size_t>(slot) * (N >> 2) + (blk_x << 5),
-          out_xs + static_cast<std::size_t>(slot) * (N >> 7) + blk_x);
+          v, out_xq + static_cast<std::size_t>(b_row) * (N >> 2) + (blk_x << 5),
+          out_xs + static_cast<std::size_t>(b_row) * (N >> 7) + blk_x);
     }
     LdsBarrier();
   }
 }
 
-template <int V, int StepBits>
+template <int V, int StepBits, bool BucketIn = false>
 __global__ void __launch_bounds__(512, 2)
     __attribute__((amdgpu_waves_per_eu(8, 8)))
     HaloTqRoutedSingleWmmaKernel(const std::int8_t* __restrict__ X,
@@ -1902,18 +1904,31 @@ __global__ void __launch_bounds__(512, 2)
   const float* ws = ws_all + static_cast<std::size_t>(expert) * N;
 
   const int live_rows = live * 16;
-  const int sl0 = (load_r < live_rows) ? s_slot[load_r] : -1;
-  const int sl1 = (load_r + 64 < live_rows) ? s_slot[load_r + 64] : -1;
-  const int sls = (tid < live_rows) ? s_slot[tid] : -1;
-  const std::int8_t* xp0 =
-      (sl0 >= 0) ? (X + static_cast<std::size_t>(sl0 / x_div) * K + load_c * 4)
-                 : nullptr;
-  const std::int8_t* xp1 =
-      (sl1 >= 0) ? (X + static_cast<std::size_t>(sl1 / x_div) * K + load_c * 4)
-                 : nullptr;
-  const float* xsp =
-      (sls >= 0) ? (xs + static_cast<std::size_t>(sls / x_div) * n_groups)
-                 : nullptr;
+  const std::int8_t* xp0 = nullptr;
+  const std::int8_t* xp1 = nullptr;
+  const float* xsp = nullptr;
+  if constexpr (BucketIn) {
+    if (load_r < m_cnt)
+      xp0 = X + static_cast<std::size_t>(m_start + load_r) * K + load_c * 4;
+    if (load_r + 64 < m_cnt)
+      xp1 =
+          X + static_cast<std::size_t>(m_start + load_r + 64) * K + load_c * 4;
+    if (tid < m_cnt)
+      xsp = xs + static_cast<std::size_t>(m_start + tid) * n_groups;
+  } else {
+    const int sl0 = (load_r < live_rows) ? s_slot[load_r] : -1;
+    const int sl1 = (load_r + 64 < live_rows) ? s_slot[load_r + 64] : -1;
+    const int sls = (tid < live_rows) ? s_slot[tid] : -1;
+    xp0 = (sl0 >= 0)
+              ? (X + static_cast<std::size_t>(sl0 / x_div) * K + load_c * 4)
+              : nullptr;
+    xp1 = (sl1 >= 0)
+              ? (X + static_cast<std::size_t>(sl1 / x_div) * K + load_c * 4)
+              : nullptr;
+    xsp = (sls >= 0)
+              ? (xs + static_cast<std::size_t>(sls / x_div) * n_groups)
+              : nullptr;
+  }
 
   uint4 xv0 = xp0 ? *reinterpret_cast<const uint4*>(xp0) : make_uint4(0, 0, 0, 0);
   uint4 xv1 = xp1 ? *reinterpret_cast<const uint4*>(xp1) : make_uint4(0, 0, 0, 0);
@@ -2381,13 +2396,23 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
       return false;
   }
 
+  const bool fused_bucket =
+      (gate_w.v == up_w.v && gate_w.step_bits == up_w.step_bits);
   const bool ok_d = DispatchMode(
       down_w.v, down_w.step_bits, [&]<int V, int StepBits>() {
-        HaloTqRoutedSingleWmmaKernel<V, StepBits>
-            <<<dim3(down_w.out / 256U, max_tiles), 512, 0, stream>>>(
-                down_xi8, down_xs, down_w.codes, down_w.scales, d_rows,
-                d_bounds, d_tiles, out_slots, static_cast<int>(down_w.out),
-                static_cast<int>(down_w.in), 1);
+        if (fused_bucket) {
+          HaloTqRoutedSingleWmmaKernel<V, StepBits, true>
+              <<<dim3(down_w.out / 256U, max_tiles), 512, 0, stream>>>(
+                  down_xi8, down_xs, down_w.codes, down_w.scales, d_rows,
+                  d_bounds, d_tiles, out_slots, static_cast<int>(down_w.out),
+                  static_cast<int>(down_w.in), 1);
+        } else {
+          HaloTqRoutedSingleWmmaKernel<V, StepBits, false>
+              <<<dim3(down_w.out / 256U, max_tiles), 512, 0, stream>>>(
+                  down_xi8, down_xs, down_w.codes, down_w.scales, d_rows,
+                  d_bounds, d_tiles, out_slots, static_cast<int>(down_w.out),
+                  static_cast<int>(down_w.in), 1);
+        }
       });
   return ok_d && hipGetLastError() == hipSuccess;
 }
