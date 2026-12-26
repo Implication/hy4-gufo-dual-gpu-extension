@@ -812,6 +812,7 @@ struct GemmArgs {
   std::uint32_t ldy;
   std::uint32_t rows;
   Exl3GemmRoute route;
+  std::uint32_t split_k{1};
 };
 
 /// The 8 trellis states lane l decodes for the WMMA A operand of one tile:
@@ -975,11 +976,24 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
     for (int i = 0; i < 8; ++i)
       w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs[u], voff[i], so, 0);
   };
+  // Optional Split-K along input dimension (dense non-fused GEMMs only).
+  const int k_total = static_cast<int>(g.w.in);
+  const int k_splits = (!Fused && g.split_k > 1U)
+                           ? static_cast<int>(g.split_k)
+                           : 1;
+  const int k_per_split = (k_total / kStep / k_splits) * kStep;
+  const int k_start = static_cast<int>(blockIdx.z) * k_per_split;
+  const int k_end = (static_cast<int>(blockIdx.z) + 1 == k_splits)
+                        ? k_total
+                        : (k_start + k_per_split);
+  const int a_start = k_start / 16;
+  const int a_end = k_end / 16;
 #pragma unroll
   for (int u = 0; u < kBlocks; ++u)
 #pragma unroll
     for (int f = 0; f < kAhead; ++f)
-      load_tile(u, f, ring[u][f]);
+      if (a_start + f < a_end)
+        load_tile(u, a_start + f, ring[u][f]);
   // Each thread's staged rows, resolved once: rows past the tile read 0.
   int stage_row[kStageLoads];
 #pragma unroll
@@ -1040,11 +1054,14 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
   // Wht128Signed's lane sign, folded into the normalization (exact).
   const float norm_sign = fmt::kHadamardNorm * SignOfLane();
   if constexpr (Fused)
-    load_fused(0);
+    load_fused(k_start);
   else
-    load_stage(0);
-  for (int k0 = 0; k0 < static_cast<int>(g.w.in); k0 += kStep) {
-    __syncthreads();
+    load_stage(k_start);
+  for (int k0 = k_start; k0 < k_end; k0 += kStep) {
+    if constexpr (Fused)
+      __syncthreads();
+    else
+      LdsBarrier();
     if constexpr (Fused) {
       const __half2 s01 = *reinterpret_cast<const __half2*>(&raw_suh.x);
       const __half2 s23 = *reinterpret_cast<const __half2*>(&raw_suh.y);
@@ -1080,8 +1097,11 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
                                   (i % kParts) * 8) = staged[n];
       }
     }
-    __syncthreads();
-    if (k0 + kStep < static_cast<int>(g.w.in)) {
+    if constexpr (Fused)
+      __syncthreads();
+    else
+      LdsBarrier();
+    if (k0 + kStep < k_end) {
       if constexpr (Fused)
         load_fused(k0 + kStep);
       else
@@ -1095,7 +1115,8 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
       for (int u = 0; u < kBlocks; ++u) {
         std::uint32_t own[4];
         DecodeAHalf<K>(ring[u][kk % kAhead], win, own);
-        load_tile(u, a + kAhead, ring[u][kk % kAhead]);
+        if (a + kAhead < a_end)
+          load_tile(u, a + kAhead, ring[u][kk % kAhead]);
         std::uint32_t frag[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1212,7 +1233,11 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         v[i] *= sv[n][i];
-      const std::size_t at = static_cast<std::size_t>(row[n]) * g.ldy + c;
+      const std::size_t at =
+          (static_cast<std::size_t>(blockIdx.z) * g.rows +
+           static_cast<std::size_t>(row[n])) *
+              g.ldy +
+          c;
       if (g.out.gate != nullptr) {
         // SwiGLU (with optional clamp and routed weight) into the next
         // projection's F16 inputs.
@@ -1264,6 +1289,41 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
         *reinterpret_cast<float4*>(g.y + at) = float4{v[0], v[1], v[2], v[3]};
       }
     }
+  }
+}
+
+/// Deterministic reduction across Split-K slices written by Exl3GemmKernel
+/// into scratch.partial[split][row][col].
+__global__ void __launch_bounds__(256)
+    Exl3SplitKReduceKernel(const float* partial, float* y, __half* y_half,
+                           std::uint32_t rows, std::uint32_t out,
+                           std::uint32_t ldy, std::uint32_t splits) {
+  const std::uint32_t idx = blockIdx.x * 256U + threadIdx.x;
+  const std::uint32_t vecs_per_row = out >> 2;
+  const std::uint32_t total = rows * vecs_per_row;
+  if (idx >= total)
+    return;
+  const std::uint32_t r = idx / vecs_per_row;
+  const std::uint32_t c4 = (idx % vecs_per_row) << 2;
+  const std::size_t stride = static_cast<std::size_t>(rows) * out;
+  const std::size_t base = static_cast<std::size_t>(r) * out + c4;
+  float4 sum = *reinterpret_cast<const float4*>(partial + base);
+  for (std::uint32_t s = 1; s < splits; ++s) {
+    const float4 v =
+        *reinterpret_cast<const float4*>(partial + s * stride + base);
+    sum.x += v.x;
+    sum.y += v.y;
+    sum.z += v.z;
+    sum.w += v.w;
+  }
+  const std::size_t dst = static_cast<std::size_t>(r) * ldy + c4;
+  if (y_half != nullptr) {
+    const __half2 h[2] = {__floats2half2_rn(sum.x, sum.y),
+                          __floats2half2_rn(sum.z, sum.w)};
+    *reinterpret_cast<uint2*>(y_half + dst) =
+        *reinterpret_cast<const uint2*>(h);
+  } else {
+    *reinterpret_cast<float4*>(y + dst) = sum;
   }
 }
 
@@ -1962,9 +2022,43 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
   const std::uint32_t in_items = x_rows * (w.in / 128);
   hipLaunchKernelGGL(Exl3InputKernel, dim3((in_items + kWaves - 1) / kWaves),
                      dim3(kBlockThreads), 0, stream, in);
-  const GemmArgs g{w, scratch.xh, w.in, out, y, ldy, rows, route};
+  // Dense low-output-width shapes (e.g. wo 3072x16384 -> 24 blocks, wq_a ->
+  // 12 blocks, wkv_a -> 5 blocks) underfill gfx1151's 20 CUs and suffer severe
+  // tail waves at M=48..128. Split along K into scratch.partial and reduce
+  // deterministically in fixed split order (shape-dependent -> row-invariant).
+  std::uint32_t split_k = 1;
+  if (route.tiles == nullptr && out.gate == nullptr &&
+      out.next_suh == nullptr && scratch.partial != nullptr) {
+    const std::uint32_t bx = (w.out + 127U) / 128U;
+    const std::uint32_t in_chunks = w.in / 64U;
+    std::uint32_t want = 1;
+    if (bx <= 24U && w.in >= 8192U) {
+      want = 4;
+    } else if (bx <= 12U && in_chunks >= 8U) {
+      want = 4;
+    } else if (bx <= 24U && in_chunks >= 8U) {
+      want = 2;
+    }
+    while (want > 1U &&
+           (in_chunks % want != 0U ||
+            static_cast<std::size_t>(want) * rows * w.out >
+                scratch.partial_elems)) {
+      want >>= 1;
+    }
+    split_k = want;
+  }
+  Exl3GemmOut gemm_out = out;
+  float* gemm_y = y;
+  std::uint32_t gemm_ldy = ldy;
+  if (split_k > 1U) {
+    gemm_out.y_half = nullptr;
+    gemm_y = scratch.partial;
+    gemm_ldy = w.out;
+  }
+  const GemmArgs g{w,      scratch.xh, w.in,  gemm_out, gemm_y,
+                   gemm_ldy, rows,     route, split_k};
   const dim3 block(kGemmWaves * 32);
-  const dim3 grid((w.out + 127) / 128, row_tiles);
+  const dim3 grid((w.out + 127) / 128, row_tiles, split_k);
   switch (w.k) {
     case 2:
       hipLaunchKernelGGL(
@@ -2003,6 +2097,12 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
       break;
     default:
       return false;
+  }
+  if (split_k > 1U) {
+    const std::uint32_t total_vecs = rows * (w.out >> 2);
+    hipLaunchKernelGGL(Exl3SplitKReduceKernel, dim3((total_vecs + 255U) / 256U),
+                       dim3(256U), 0, stream, scratch.partial, y, out.y_half,
+                       rows, w.out, ldy, split_k);
   }
   return hipGetLastError() == hipSuccess;
 }
