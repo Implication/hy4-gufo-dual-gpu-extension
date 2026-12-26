@@ -1235,6 +1235,186 @@ __global__ void HaloTqMoeSingle2TileKernel(
 }
 
 // =============================================================================
+// 6b. Expert-Grouped Speculative MoE Verify (n = 2..16, slots <= 256):
+//     Groups repeated expert IDs across draft tokens in ~1.5 us (1 workgroup,
+//     no host sync) so each active expert is decoded ONCE into wave-local LDS
+//     and multiplied against all cnt (1..16) routed slots via INT8 WMMA.
+// =============================================================================
+struct alignas(4) MoeVerifyGroup {
+  std::int32_t exp_id;
+  std::uint32_t cnt;
+  std::int16_t slot[16];
+};
+
+struct alignas(4) MoeVerifyGroupTable {
+  std::uint32_t n_groups;
+  std::uint32_t n_invalid;
+  MoeVerifyGroup groups[256];
+};
+
+constexpr std::size_t kMoeVerifyTableWords =
+    (sizeof(MoeVerifyGroupTable) + sizeof(u32) - 1U) / sizeof(u32);
+
+__global__ void GroupVerifySlotsKernel(const std::int32_t* __restrict__ ids,
+                                       int slots, int n_experts,
+                                       MoeVerifyGroupTable* __restrict__ tbl) {
+  __shared__ std::int32_t s_id[256];
+  __shared__ std::uint32_t s_n_groups;
+  __shared__ std::uint32_t s_n_invalid;
+
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+    s_n_groups = 0;
+    s_n_invalid = 0;
+  }
+  int my_id = -1;
+  if (tid < slots) {
+    const int e = ids[tid];
+    if (e >= 0 && e < n_experts) {
+      my_id = e;
+    } else {
+      atomicAdd(&s_n_invalid, 1U);
+    }
+  }
+  s_id[tid] = my_id;
+  __syncthreads();
+
+  if (tid < slots && my_id >= 0) {
+    int earlier = 0;
+    for (int j = 0; j < tid; ++j) {
+      if (s_id[j] == my_id) ++earlier;
+    }
+    if ((earlier & 15) == 0) {
+      const std::uint32_t g = atomicAdd(&s_n_groups, 1U);
+      MoeVerifyGroup& dst = tbl->groups[g];
+      dst.exp_id = my_id;
+      std::uint32_t cnt = 0;
+      for (int j = tid; j < slots && cnt < 16U; ++j) {
+        if (s_id[j] == my_id) {
+          dst.slot[cnt++] = static_cast<std::int16_t>(j);
+        }
+      }
+      dst.cnt = cnt;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    tbl->n_groups = s_n_groups;
+    tbl->n_invalid = s_n_invalid;
+  }
+}
+
+__global__ void ZeroInvalidVerifySlotsKernel(
+    const MoeVerifyGroupTable* __restrict__ tbl,
+    const std::int32_t* __restrict__ ids, int slots, int n_experts,
+    float* __restrict__ out_slots, int out_dim) {
+  if (tbl->n_invalid == 0U) return;
+  const int s = static_cast<int>(blockIdx.y);
+  if (s >= slots) return;
+  const int e = ids[s];
+  if (e >= 0 && e < n_experts) return;
+  float* dst = out_slots + static_cast<std::size_t>(s) * out_dim;
+  for (int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < out_dim; i += static_cast<int>(gridDim.x) * blockDim.x) {
+    dst[i] = 0.0F;
+  }
+}
+
+template <int V, int StepBits, bool Paired>
+__global__ void HaloTqMoeGroupedVerifyWmmaKernel(
+    const u32* __restrict__ w0, const float* __restrict__ ws0,
+    const u32* __restrict__ w1, const float* __restrict__ ws1,
+    const MoeVerifyGroupTable* __restrict__ tbl,
+    const std::int8_t* __restrict__ X, const float* __restrict__ xs,
+    float* __restrict__ y0_all, float* __restrict__ y1_all, int N, int K,
+    int max_groups, int x_div) {
+  constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
+
+  const bool second = Paired && (static_cast<int>(blockIdx.y) >= max_groups);
+  const int g_idx =
+      second ? (static_cast<int>(blockIdx.y) - max_groups)
+             : static_cast<int>(blockIdx.y);
+  if (static_cast<std::uint32_t>(g_idx) >= tbl->n_groups) return;
+
+  __shared__ u32 lds_w[4][16][33];
+  __shared__ std::int32_t s_slot[16];
+  __shared__ std::int32_t s_xrow[16];
+
+  const int tid = threadIdx.x;
+  const int exp_id = tbl->groups[g_idx].exp_id;
+  const int cnt = static_cast<int>(tbl->groups[g_idx].cnt);
+  if (tid < 16) {
+    const int sl =
+        (tid < cnt) ? static_cast<int>(tbl->groups[g_idx].slot[tid]) : -1;
+    s_slot[tid] = sl;
+    s_xrow[tid] = (sl >= 0) ? (sl / x_div) : (tbl->groups[g_idx].slot[0] / x_div);
+  }
+  __syncthreads();
+
+  const u32* w_all = second ? w1 : w0;
+  const float* ws_all = second ? ws1 : ws0;
+  float* y_all = second ? y1_all : y0_all;
+
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int t = (static_cast<int>(blockIdx.x) << 2) + wave;
+  const int l16 = lane & 15;
+  const int half = lane >> 4;
+  const int run = t >> 4;
+  const int tin = t & 15;
+  const int n_groups = K >> 7;
+
+  const std::size_t exp_u32 =
+      static_cast<std::size_t>(N >> 8) * (static_cast<std::size_t>(K) * 4 * B);
+  const u32* p_run =
+      w_all + static_cast<std::size_t>(exp_id) * exp_u32 +
+      static_cast<std::size_t>(run) * (static_cast<std::size_t>(K) * 4 * B);
+  const float* ws = ws_all + static_cast<std::size_t>(exp_id) * N;
+
+  const int x_row_l16 = s_xrow[l16];
+  const std::int8_t* x_base = X + static_cast<std::size_t>(x_row_l16) * K;
+
+  float acc[8] = {};
+#pragma unroll 1
+  for (int g = 0; g < n_groups; ++g) {
+    const u32* p_rg = p_run + static_cast<std::size_t>(g) * (512 * B);
+    DecodeTileToLds<V, StepBits>(p_rg, tin, lane, &lds_w[wave][0][0]);
+    __builtin_amdgcn_wave_barrier();
+
+    i32x8 c = {};
+    const std::int8_t* x_ptr = x_base + (g << 7);
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
+      const i32x4 b_vec =
+          *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][ks * 4]);
+      c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
+                                                     c, false);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int m = 2 * e + half;
+      const float s =
+          (m < cnt)
+              ? xs[static_cast<std::size_t>(s_xrow[m]) * n_groups + g]
+              : 0.0F;
+      acc[e] = __builtin_fmaf(static_cast<float>(c[e]), s, acc[e]);
+    }
+  }
+
+  const int col_n = t * 16 + l16;
+  const float wsc = ws[col_n];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int m = 2 * e + half;
+    if (m < cnt) {
+      const int sl = s_slot[m];
+      y_all[static_cast<std::size_t>(sl) * N + col_n] = acc[e] * wsc;
+    }
+  }
+}
+
+// =============================================================================
 // 7. Routed MoE Prefill: 512-Thread (16-Wave) INT8 WMMA Kernels
 //    - Fused Gate+Up+SwiGLU+WHT128+a8g128: waves 0..7 gate, waves 8..15 up
 //      (128 N cols/block -> exact WHT128 group, skips empty 16-slot tiles!)
@@ -1755,6 +1935,70 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
   const std::uint32_t slots = n * used;
   if (!HaloTqQuantizeInput(latent, nullptr, n, gate_w.in, scratch, stream))
     return false;
+
+  const std::size_t max_xq_used = std::max(
+      static_cast<std::size_t>(n) * (gate_w.in / 4U),
+      static_cast<std::size_t>(slots) * (down_w.in / 4U));
+  if (n >= 2U && n <= 16U && slots <= 256U &&
+      scratch.xq_words >= max_xq_used + kMoeVerifyTableWords) {
+    auto* tbl = reinterpret_cast<MoeVerifyGroupTable*>(
+        scratch.xq + (scratch.xq_words - kMoeVerifyTableWords));
+    GroupVerifySlotsKernel<<<1, 256, 0, stream>>>(
+        ids, static_cast<int>(slots), static_cast<int>(gate_w.experts), tbl);
+    if (hipGetLastError() != hipSuccess) return false;
+    ZeroInvalidVerifySlotsKernel<<<dim3(4, slots), 256, 0, stream>>>(
+        tbl, ids, static_cast<int>(slots), static_cast<int>(down_w.experts),
+        out_slots, static_cast<int>(down_w.out));
+    if (hipGetLastError() != hipSuccess) return false;
+
+    const auto* x_i8 = reinterpret_cast<const std::int8_t*>(scratch.xq);
+    if (gate_w.v == up_w.v && gate_w.step_bits == up_w.step_bits) {
+      const bool ok = DispatchMode(
+          gate_w.v, gate_w.step_bits, [&]<int V, int StepBits>() {
+            HaloTqMoeGroupedVerifyWmmaKernel<V, StepBits, true>
+                <<<dim3(gate_w.out / 64U, 2 * slots), 128, 0, stream>>>(
+                    gate_w.codes, gate_w.scales, up_w.codes, up_w.scales, tbl,
+                    x_i8, scratch.xs, ffn_a, ffn_b,
+                    static_cast<int>(gate_w.out), static_cast<int>(gate_w.in),
+                    static_cast<int>(slots), static_cast<int>(used));
+          });
+      if (!ok || hipGetLastError() != hipSuccess) return false;
+    } else {
+      const bool ok_g = DispatchMode(
+          gate_w.v, gate_w.step_bits, [&]<int V, int StepBits>() {
+            HaloTqMoeGroupedVerifyWmmaKernel<V, StepBits, false>
+                <<<dim3(gate_w.out / 64U, slots), 128, 0, stream>>>(
+                    gate_w.codes, gate_w.scales, nullptr, nullptr, tbl, x_i8,
+                    scratch.xs, ffn_a, nullptr, static_cast<int>(gate_w.out),
+                    static_cast<int>(gate_w.in), static_cast<int>(slots),
+                    static_cast<int>(used));
+          });
+      const bool ok_u = DispatchMode(
+          up_w.v, up_w.step_bits, [&]<int V, int StepBits>() {
+            HaloTqMoeGroupedVerifyWmmaKernel<V, StepBits, false>
+                <<<dim3(up_w.out / 64U, slots), 128, 0, stream>>>(
+                    up_w.codes, up_w.scales, nullptr, nullptr, tbl, x_i8,
+                    scratch.xs, ffn_b, nullptr, static_cast<int>(up_w.out),
+                    static_cast<int>(up_w.in), static_cast<int>(slots),
+                    static_cast<int>(used));
+          });
+      if (!ok_g || !ok_u || hipGetLastError() != hipSuccess) return false;
+    }
+    if (!HaloTqSwigluQuantizeInput(ffn_a, ffn_b, route_w, limit, slots,
+                                   down_w.in, scratch, stream))
+      return false;
+
+    const auto* down_i8 = reinterpret_cast<const std::int8_t*>(scratch.xq);
+    const bool ok_d = DispatchMode(
+        down_w.v, down_w.step_bits, [&]<int V, int StepBits>() {
+          HaloTqMoeGroupedVerifyWmmaKernel<V, StepBits, false>
+              <<<dim3(down_w.out / 64U, slots), 128, 0, stream>>>(
+                  down_w.codes, down_w.scales, nullptr, nullptr, tbl, down_i8,
+                  scratch.xs, out_slots, nullptr, static_cast<int>(down_w.out),
+                  static_cast<int>(down_w.in), static_cast<int>(slots), 1);
+        });
+    return ok_d && hipGetLastError() == hipSuccess;
+  }
 
   const u32* down_xq = scratch.xq;
   const float* down_xs = scratch.xs;

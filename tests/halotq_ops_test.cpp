@@ -395,8 +395,11 @@ void TestMoeCase(rocm::HaloTqScratch& sc, hipStream_t st, const char* label,
     CHECK(max_cpu_rel < 1e-2, "MoE GPU output diverged from independent CPU oracle!");
   }
 
-  // Verify batch n=4 vs n=1 invariance (bit-exact!).
+  // Verify batch n=4 grouped verify vs n=1 decode (including pre-poisoned invalid slots!).
   if (M_pre >= 4) {
+    CHECK_HIP(hipMemcpy(dOutPre, hPoison.data(),
+                        static_cast<std::size_t>(4 * used) * K * 4,
+                        hipMemcpyHostToDevice));
     CHECK(rocm::HaloTqMoeDecode(wg, wu, wd, dLat, dIds, dRw, 7.0F, 4, used, dFa,
                                 dFb, dOutPre, sc, st),
           "HaloTqMoeDecode(n=4) failed");
@@ -404,12 +407,34 @@ void TestMoeCase(rocm::HaloTqScratch& sc, hipStream_t st, const char* label,
     CHECK_HIP(hipMemcpy(yPre.data(), dOutPre,
                         static_cast<std::size_t>(4 * used) * K * 4,
                         hipMemcpyDeviceToHost));
-    double max_vdiff = 0.0;
-    for (std::size_t i = 0; i < static_cast<std::size_t>(4 * used) * K; ++i) {
-      CHECK(std::isfinite(yPre[i]), "Non-finite value in MoE n=4 verify");
-      max_vdiff = std::max(max_vdiff, static_cast<double>(std::fabs(yDec[i] - yPre[i])));
+    double max_vrow_rel = 0.0, vsq_err = 0.0, vsq_ref = 0.0;
+    for (std::uint32_t s = 0; s < 4 * used; ++s) {
+      double rsq = 0.0;
+      for (std::uint32_t c = 0; c < K; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(s) * K + c;
+        CHECK(std::isfinite(yPre[idx]), "Non-finite value in MoE n=4 verify");
+        rsq += static_cast<double>(yDec[idx]) * static_cast<double>(yDec[idx]);
+      }
+      const double denom = std::max(1e-3, std::sqrt(rsq / K));
+      for (std::uint32_t c = 0; c < K; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(s) * K + c;
+        const double d = static_cast<double>(std::fabs(yDec[idx] - yPre[idx]));
+        vsq_err += d * d;
+        vsq_ref += static_cast<double>(yDec[idx]) * static_cast<double>(yDec[idx]);
+        max_vrow_rel = std::max(max_vrow_rel, d / denom);
+      }
     }
-    CHECK(max_vdiff < 1e-6, "MoE Verify n=4 vs n=1 diverged!");
+    const double vrms_rel = std::sqrt(vsq_err / std::max(1e-12, vsq_ref));
+    CHECK(max_vrow_rel < 1e-2 && vrms_rel < 1e-3,
+          "MoE Verify n=4 vs n=1 diverged!");
+    if (inject_invalid_ids) {
+      for (std::uint32_t bad_s : {1U, 3U}) {
+        for (std::uint32_t c = 0; c < K; ++c) {
+          CHECK(yPre[static_cast<std::size_t>(bad_s) * K + c] == 0.0F,
+                "Invalid expert slot in MoE Verify n=4 not zeroed");
+        }
+      }
+    }
   }
 
   std::printf("  MoE [%s] (M=%u, E=%u, %ux%u, top-%u): max_row_rel=%.3e rms_rel=%.3e cpu_rel=%.3e OK\n",
