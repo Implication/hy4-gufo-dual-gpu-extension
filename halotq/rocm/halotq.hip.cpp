@@ -1045,7 +1045,8 @@ __global__ void HaloTqMoePairedGemvKernel(
     const u32* __restrict__ w1, const float* __restrict__ ws1,
     const std::int32_t* __restrict__ ids, const u32* __restrict__ x_all,
     const float* __restrict__ xs_all, float* __restrict__ y0_all,
-    float* __restrict__ y1_all, int N, int K, int slots, int x_div) {
+    float* __restrict__ y1_all, int N, int K, int slots, int x_div,
+    int n_experts) {
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
   const bool second = (static_cast<int>(blockIdx.y) >= slots);
   const int slot = second ? (static_cast<int>(blockIdx.y) - slots)
@@ -1057,6 +1058,12 @@ __global__ void HaloTqMoePairedGemvKernel(
 
   const int t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
+  if (exp_id < 0 || exp_id >= n_experts) {
+    float* y = y_all + static_cast<std::size_t>(slot) * N;
+    const int base = t * 16;
+    if (lane < 16) y[base + lane] = 0.0F;
+    return;
+  }
   const int run = t >> 4;
   const int tin = t & 15;
   const int pin = (tin - 1) & 15;
@@ -1109,7 +1116,7 @@ __global__ void HaloTqMoeSingle2TileKernel(
     const u32* __restrict__ w_all, const float* __restrict__ ws_all,
     const std::int32_t* __restrict__ ids, const u32* __restrict__ x_all,
     const float* __restrict__ xs_all, float* __restrict__ y_all, int N, int K,
-    int x_div) {
+    int x_div, int n_experts) {
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
 
   const int slot = static_cast<int>(blockIdx.y);
@@ -1121,6 +1128,12 @@ __global__ void HaloTqMoeSingle2TileKernel(
   const int tin0 = (blk_x & 1) * 8 + wave * 2;
   const int tin1 = tin0 + 1;
   const int pin0 = (tin0 - 1) & 15;
+  if (exp_id < 0 || exp_id >= n_experts) {
+    float* y = y_all + static_cast<std::size_t>(slot) * N;
+    const int base0 = run * 256 + tin0 * 16;
+    y[base0 + lane] = 0.0F;
+    return;
+  }
 
   const std::size_t exp_u32 =
       static_cast<std::size_t>(N >> 8) * (static_cast<std::size_t>(K) * 4 * B);
@@ -1607,6 +1620,19 @@ bool HaloTqSwigluQuantizeInput(const float* gate, const float* up,
   return hipGetLastError() == hipSuccess;
 }
 
+__global__ void ZeroOutIfSkippedSlotsKernel(const std::int32_t* __restrict__ d_bounds,
+                                            int n_experts, int slots,
+                                            float* __restrict__ out_slots,
+                                            int out_dim) {
+  // Fast path: when all slots are valid, d_bounds[n_experts] == slots -> 0 writes!
+  if (d_bounds[n_experts] >= slots) return;
+  const std::size_t total = static_cast<std::size_t>(slots) * out_dim;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    out_slots[i] = 0.0F;
+  }
+}
+
 bool HaloTqDense(const HaloTqWeights& w, const float* x_f32,
                  const __half* x_f16, float* y_f32, __half* y_f16,
                  std::uint32_t rows, bool batched,
@@ -1615,6 +1641,9 @@ bool HaloTqDense(const HaloTqWeights& w, const float* x_f32,
   if (!w.codes || !w.scales || !ValidMode(w.v, w.step_bits) ||
       (w.out % 256) != 0 || (w.in % 128) != 0 || rows == 0)
     return false;
+  // Dense prefill (rows > 16) does not implement fused gate_y or add; fail
+  // explicitly rather than silently dropping the requested operation.
+  if (rows > 16U && (gate_y != nullptr || add != nullptr)) return false;
   if (!input_ready &&
       !HaloTqQuantizeInput(x_f32, x_f16, rows, w.in, scratch, stream))
     return false;
@@ -1668,8 +1697,9 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                      std::uint32_t n, std::uint32_t used, float* ffn_a,
                      float* ffn_b, float* out_slots,
                      const HaloTqScratch& scratch, hipStream_t stream) {
-  if (n == 0 || used == 0 || gate_w.in != up_w.in || gate_w.out != up_w.out ||
-      down_w.in != gate_w.out)
+  if (n == 0 || used == 0 || gate_w.experts == 0 ||
+      gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
+      gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
     return false;
   const std::uint32_t slots = n * used;
   if (!HaloTqQuantizeInput(latent, nullptr, n, gate_w.in, scratch, stream))
@@ -1688,7 +1718,8 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                   gate_w.codes, gate_w.scales, up_w.codes, up_w.scales, ids,
                   scratch.xq, scratch.xs, ffn_a, ffn_b,
                   static_cast<int>(gate_w.out), static_cast<int>(gate_w.in),
-                  static_cast<int>(slots), static_cast<int>(used));
+                  static_cast<int>(slots), static_cast<int>(used),
+                  static_cast<int>(gate_w.experts));
         });
     if (!ok || hipGetLastError() != hipSuccess) return false;
     if (!HaloTqSwigluQuantizeInput(ffn_a, ffn_b, route_w, limit, slots,
@@ -1701,7 +1732,8 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
               <<<dim3(gate_w.out / 128U, slots), 128, 0, stream>>>(
                   gate_w.codes, gate_w.scales, ids, scratch.xq, scratch.xs,
                   ffn_a, static_cast<int>(gate_w.out),
-                  static_cast<int>(gate_w.in), static_cast<int>(used));
+                  static_cast<int>(gate_w.in), static_cast<int>(used),
+                  static_cast<int>(gate_w.experts));
         });
     const bool ok_u = DispatchMode(
         up_w.v, up_w.step_bits, [&]<int V, int StepBits>() {
@@ -1709,7 +1741,7 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
               <<<dim3(up_w.out / 128U, slots), 128, 0, stream>>>(
                   up_w.codes, up_w.scales, ids, scratch.xq, scratch.xs, ffn_b,
                   static_cast<int>(up_w.out), static_cast<int>(up_w.in),
-                  static_cast<int>(used));
+                  static_cast<int>(used), static_cast<int>(up_w.experts));
         });
     if (!ok_g || !ok_u || hipGetLastError() != hipSuccess) return false;
     if (!HaloTqSwigluQuantizeInput(ffn_a, ffn_b, route_w, limit, slots,
@@ -1722,7 +1754,8 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
         HaloTqMoeSingle2TileKernel<V, StepBits>
             <<<dim3(down_w.out / 128U, slots), 128, 0, stream>>>(
                 down_w.codes, down_w.scales, ids, down_xq, down_xs, out_slots,
-                static_cast<int>(down_w.out), static_cast<int>(down_w.in), 1);
+                static_cast<int>(down_w.out), static_cast<int>(down_w.in), 1,
+                static_cast<int>(down_w.experts));
       });
   return ok_d && hipGetLastError() == hipSuccess;
 }
@@ -1735,10 +1768,17 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                       std::uint32_t used, float* ffn_a, float* ffn_b,
                       float* out_slots, const HaloTqScratch& scratch,
                       hipStream_t stream) {
-  if (n == 0 || used == 0 || max_tiles == 0 || gate_w.in != up_w.in ||
-      gate_w.out != up_w.out || down_w.in != gate_w.out)
+  if (n == 0 || used == 0 || max_tiles == 0 || gate_w.experts == 0 ||
+      gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
+      gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
     return false;
   const std::uint32_t slots = n * used;
+  // Guard skipped slots (invalid expert IDs filtered out by routed_plan_kernel)
+  // with zero cost when all slots are valid.
+  ZeroOutIfSkippedSlotsKernel<<<160, 256, 0, stream>>>(
+      d_bounds, static_cast<int>(down_w.experts), static_cast<int>(slots),
+      out_slots, static_cast<int>(down_w.out));
+  if (hipGetLastError() != hipSuccess) return false;
   if (!HaloTqQuantizeInput(nullptr, latent_f16, n, gate_w.in, scratch, stream))
     return false;
 

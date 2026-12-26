@@ -157,6 +157,8 @@ public:
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
   /// SHA-256 hex identity of an EXL3 pack (empty for GGUF models).
   [[nodiscard]] std::string Exl3Identity() const;
+  /// Content-bound SHA-256 hex identity of a HaloTQ pack (empty for non-HaloTQ).
+  [[nodiscard]] std::string HaloTqIdentity() const { return halotq_identity_; }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(std::uint32_t max_context,
                                                        std::string* error);
@@ -233,6 +235,7 @@ private:
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
   halotq::rocm::HaloTqScratch halotq_scratch_{}; // shared HaloTQ scratch
+  std::string halotq_identity_;                  // content-bound SHA-256 identity
   std::unique_ptr<EngramReader>
       engram_reader_;  // FP8, Q5_0 or EXL3 rows, direct reads
   int engram_type_ = 0;

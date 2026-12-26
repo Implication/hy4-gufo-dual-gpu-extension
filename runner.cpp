@@ -1539,15 +1539,11 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
       if (is_halotq) {
-        std::ifstream mf(std::filesystem::path(options.model_path) / "halotq.json",
-                         std::ios::binary);
-        std::ostringstream ss;
-        ss << mf.rdbuf();
-        const std::string text = ss.str();
-        crypto::Sha256Hasher h;
-        h.Update({reinterpret_cast<const std::uint8_t*>(text.data()),
-                  text.size()});
-        model_fingerprint = h.FinishHex();
+        model_fingerprint = model->HaloTqIdentity();
+        if (model_fingerprint.empty()) {
+          set_error("Hy4 HaloTQ load failed: missing validated content identity");
+          return nullptr;
+        }
       } else {
         model_fingerprint = is_exl3 ? model->Exl3Identity()
                                     : core::GgufIdentityHex(*reader);

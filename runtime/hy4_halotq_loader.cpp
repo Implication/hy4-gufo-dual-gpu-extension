@@ -7,19 +7,24 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
+#include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/json.hpp>
 #include <gufo/ext/platform/fs.hpp>
+#include <gufo/ext/sha256.hpp>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "halotq/format.hpp"
@@ -38,6 +43,139 @@ bool Fail(std::string* error, const std::string& what) {
   if (error) *error = what;
   return false;
 }
+
+bool RequireU64(const json::Value& obj, const char* field,
+                const std::string& tensor, std::uint64_t* out,
+                std::string* error) {
+  const json::Value* v = obj.find(field);
+  if (!v || !v->is_number()) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor +
+                           "' missing numeric field '" + field + "'");
+  }
+  const double d = v->as_double();
+  if (!std::isfinite(d) || d < 0.0 || std::floor(d) != d ||
+      d > static_cast<double>(std::numeric_limits<std::uint64_t>::max())) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor +
+                           "' invalid integer field '" + field + "'");
+  }
+  *out = static_cast<std::uint64_t>(d);
+  return true;
+}
+
+bool RequireU32(const json::Value& obj, const char* field,
+                const std::string& tensor, std::uint32_t* out,
+                std::string* error) {
+  std::uint64_t v = 0;
+  if (!RequireU64(obj, field, tensor, &v, error)) return false;
+  if (v > std::numeric_limits<std::uint32_t>::max()) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor + "' field '" + field +
+                           "' overflows uint32");
+  }
+  *out = static_cast<std::uint32_t>(v);
+  return true;
+}
+
+bool MulU64(std::uint64_t a, std::uint64_t b, std::uint64_t* out) {
+  if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) return false;
+  *out = a * b;
+  return true;
+}
+
+bool AddU64(std::uint64_t a, std::uint64_t b, std::uint64_t* out) {
+  if (a > std::numeric_limits<std::uint64_t>::max() - b) return false;
+  *out = a + b;
+  return true;
+}
+
+bool ExpectedGgmlBytes(int ggml_type, const std::vector<std::uint64_t>& dims,
+                       const std::string& tensor, std::uint64_t* out_bytes,
+                       std::string* error) {
+  if (dims.empty()) {
+    return Fail(error, "hy4 halotq: raw tensor '" + tensor + "' has empty dims");
+  }
+  std::uint64_t block = 0;
+  std::uint64_t type_bytes = 0;
+  switch (ggml_type) {
+    case HY4_TYPE_F32: block = 1; type_bytes = 4; break;
+    case HY4_TYPE_F16: block = 1; type_bytes = 2; break;
+    case HY4_TYPE_BF16: block = 1; type_bytes = 2; break;
+    case HY4_TYPE_F8_E4M3: block = 1; type_bytes = 1; break;
+    case HY4_TYPE_Q5_0: block = 32; type_bytes = 22; break;
+    case HY4_TYPE_Q8_0: block = 32; type_bytes = 34; break;
+    case HY4_TYPE_Q4_K: block = 256; type_bytes = 144; break;
+    case HY4_TYPE_Q5_K: block = 256; type_bytes = 176; break;
+    case HY4_TYPE_Q6_K: block = 256; type_bytes = 210; break;
+    default:
+      return Fail(error, "hy4 halotq: raw tensor '" + tensor +
+                             "' unsupported ggml_type " +
+                             std::to_string(ggml_type));
+  }
+  for (std::uint64_t d : dims) {
+    if (d == 0) {
+      return Fail(error, "hy4 halotq: raw tensor '" + tensor +
+                             "' has zero dimension");
+    }
+  }
+  if ((dims[0] % block) != 0) {
+    return Fail(error, "hy4 halotq: raw tensor '" + tensor + "' dim[0]=" +
+                           std::to_string(dims[0]) +
+                           " not divisible by block size " +
+                           std::to_string(block));
+  }
+  std::uint64_t total = 0;
+  if (!MulU64(dims[0] / block, type_bytes, &total)) {
+    return Fail(error, "hy4 halotq: raw tensor '" + tensor +
+                           "' byte size overflows uint64");
+  }
+  for (std::size_t i = 1; i < dims.size(); ++i) {
+    if (!MulU64(total, dims[i], &total)) {
+      return Fail(error, "hy4 halotq: raw tensor '" + tensor +
+                             "' byte size overflows uint64");
+    }
+  }
+  *out_bytes = total;
+  return true;
+}
+
+bool ExpectedHaloTqBytes(int v, int step_bits, std::uint32_t experts,
+                         std::uint32_t out_dim, std::uint32_t in_dim,
+                         const std::string& tensor, std::uint64_t* codes_bytes,
+                         std::uint64_t* scales_bytes, std::string* error) {
+  if (!halotq::ValidMode(v, step_bits)) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor +
+                           "' invalid mode (v=" + std::to_string(v) +
+                           ", step_bits=" + std::to_string(step_bits) + ")");
+  }
+  if (experts == 0 || out_dim == 0 || in_dim == 0 ||
+      (out_dim % halotq::kRunRows) != 0 ||
+      (in_dim % halotq::kHadamardSize) != 0) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor +
+                           "' invalid dimensions (experts=" +
+                           std::to_string(experts) + ", out=" +
+                           std::to_string(out_dim) + ", in=" +
+                           std::to_string(in_dim) + ")");
+  }
+  std::uint64_t expert_words = 0, c_bytes = 0, s_bytes = 0;
+  const std::uint64_t b = halotq::BytesPerColTile(v, step_bits);
+  if (!MulU64(out_dim / halotq::kRunRows, in_dim, &expert_words) ||
+      !MulU64(expert_words, 4U * b, &expert_words) ||
+      !MulU64(experts, expert_words, &c_bytes) ||
+      !MulU64(c_bytes, 4U, &c_bytes) ||
+      !MulU64(experts, out_dim, &s_bytes) ||
+      !MulU64(s_bytes, 4U, &s_bytes)) {
+    return Fail(error, "hy4 halotq: tensor '" + tensor +
+                           "' byte calculation overflows uint64");
+  }
+  *codes_bytes = c_bytes;
+  *scales_bytes = s_bytes;
+  return true;
+}
+
+struct ShardRange {
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;
+  std::string label;
+};
 
 struct TensorEntry {
   std::string name;
@@ -74,11 +212,21 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
   }
   std::stringstream ss;
   ss << mf.rdbuf();
+  const std::string manifest_text = ss.str();
   json::Value manifest;
   try {
-    manifest = json::parse(ss.str());
+    manifest = json::parse(manifest_text);
   } catch (const std::exception& e) {
     Fail(error, std::string("hy4 halotq: invalid halotq.json: ") + e.what());
+    return nullptr;
+  }
+  if (!manifest.is_object()) {
+    Fail(error, "hy4 halotq: halotq.json root must be an object");
+    return nullptr;
+  }
+  const std::string format = manifest.member_str("format");
+  if (format != "halotq-v1") {
+    Fail(error, "hy4 halotq: unsupported manifest format '" + format + "'");
     return nullptr;
   }
 
@@ -106,6 +254,7 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
 
   // Open disk-backed FP8 Engram table (prefer explicit engram_gguf, else from
   // config_gguf split).
+  std::string engram_identity;
   if (!c.engram_layers.empty()) {
     const core::GgufReader* er = &r;
     std::unique_ptr<core::GgufReader> extra_engram;
@@ -121,6 +270,7 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       Fail(error, "hy4 halotq: missing per_layer_token_embd.weight");
       return nullptr;
     }
+    engram_identity = core::GgufIdentityHex(*er);
     const int etype = static_cast<int>(t->type);
     std::uint32_t row_bytes = 0;
     if (etype == HY4_TYPE_F8_E4M3) {
@@ -167,57 +317,192 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     return nullptr;
   }
 
-  // Parse manifest tensor table & compute exact resident bytes.
+  // Parse and strictly validate manifest tensor table BEFORE mapping or
+  // allocating any GPU memory.
   std::unordered_map<std::string, TensorEntry> table;
   std::unordered_map<std::string, std::uint32_t> shard_index;
   std::vector<std::string> shard_names;
+  std::vector<std::vector<ShardRange>> shard_ranges;
   std::uint64_t total_bytes = 0;
+
   for (const auto& [name, val] : tensors_val->members()) {
+    if (!val.is_object()) {
+      Fail(error, "hy4 halotq: tensor '" + name + "' entry must be an object");
+      return nullptr;
+    }
     TensorEntry e;
     e.name = name;
     e.shard = val.member_str("shard");
-    if (shard_index.find(e.shard) == shard_index.end()) {
-      shard_index.emplace(e.shard, static_cast<std::uint32_t>(shard_names.size()));
-      shard_names.push_back(e.shard);
+    if (e.shard.empty()) {
+      Fail(error, "hy4 halotq: tensor '" + name + "' missing shard name");
+      return nullptr;
     }
+    auto [sit, inserted] =
+        shard_index.emplace(e.shard, static_cast<std::uint32_t>(shard_names.size()));
+    if (inserted) {
+      shard_names.push_back(e.shard);
+      shard_ranges.emplace_back();
+    }
+    const std::uint32_t sidx = sit->second;
     const std::string kind = val.member_str("kind");
     if (kind == "halotq") {
       e.is_halotq = true;
-      e.v = static_cast<int>(val.find("v")->as_size());
-      e.step_bits = static_cast<int>(val.find("step_bits")->as_size());
-      e.experts = static_cast<std::uint32_t>(val.find("experts")->as_size());
-      e.out = static_cast<std::uint32_t>(val.find("out")->as_size());
-      e.in = static_cast<std::uint32_t>(val.find("in")->as_size());
-      e.codes_offset = val.find("codes_offset")->as_size();
-      e.codes_bytes = val.find("codes_bytes")->as_size();
-      e.scales_offset = val.find("scales_offset")->as_size();
-      e.scales_bytes = val.find("scales_bytes")->as_size();
-      total_bytes += e.codes_bytes + e.scales_bytes;
-    } else {
+      std::uint32_t v_u32 = 0, sb_u32 = 0;
+      if (!RequireU32(val, "v", name, &v_u32, error) ||
+          !RequireU32(val, "step_bits", name, &sb_u32, error) ||
+          !RequireU32(val, "experts", name, &e.experts, error) ||
+          !RequireU32(val, "out", name, &e.out, error) ||
+          !RequireU32(val, "in", name, &e.in, error) ||
+          !RequireU64(val, "codes_offset", name, &e.codes_offset, error) ||
+          !RequireU64(val, "codes_bytes", name, &e.codes_bytes, error) ||
+          !RequireU64(val, "scales_offset", name, &e.scales_offset, error) ||
+          !RequireU64(val, "scales_bytes", name, &e.scales_bytes, error)) {
+        return nullptr;
+      }
+      e.v = static_cast<int>(v_u32);
+      e.step_bits = static_cast<int>(sb_u32);
+      std::uint64_t exp_codes = 0, exp_scales = 0;
+      if (!ExpectedHaloTqBytes(e.v, e.step_bits, e.experts, e.out, e.in, name,
+                               &exp_codes, &exp_scales, error)) {
+        return nullptr;
+      }
+      if (e.codes_bytes != exp_codes) {
+        Fail(error, "hy4 halotq: tensor '" + name + "' codes_bytes mismatch: expected " +
+                        std::to_string(exp_codes) + ", got " +
+                        std::to_string(e.codes_bytes));
+        return nullptr;
+      }
+      if (e.scales_bytes != exp_scales) {
+        Fail(error, "hy4 halotq: tensor '" + name + "' scales_bytes mismatch: expected " +
+                        std::to_string(exp_scales) + ", got " +
+                        std::to_string(e.scales_bytes));
+        return nullptr;
+      }
+      if ((e.codes_offset & 3U) != 0 || (e.scales_offset & 3U) != 0) {
+        Fail(error, "hy4 halotq: tensor '" + name + "' offsets must be 4-byte aligned");
+        return nullptr;
+      }
+      if (e.codes_offset > std::numeric_limits<std::uint64_t>::max() - e.codes_bytes ||
+          e.scales_offset > std::numeric_limits<std::uint64_t>::max() - e.scales_bytes) {
+        Fail(error, "hy4 halotq: tensor '" + name + "' offset+bytes overflow");
+        return nullptr;
+      }
+      shard_ranges[sidx].push_back(
+          {e.codes_offset, e.codes_offset + e.codes_bytes, name + ":codes"});
+      shard_ranges[sidx].push_back(
+          {e.scales_offset, e.scales_offset + e.scales_bytes, name + ":scales"});
+      if (!AddU64(total_bytes, e.codes_bytes, &total_bytes) ||
+          !AddU64(total_bytes, e.scales_bytes, &total_bytes)) {
+        Fail(error, "hy4 halotq: total resident bytes overflow uint64");
+        return nullptr;
+      }
+    } else if (kind == "raw") {
       e.is_halotq = false;
-      e.ggml_type = static_cast<int>(val.find("ggml_type")->as_size());
-      for (const auto& d : val.find("dims")->items())
-        e.dims.push_back(d.as_size());
-      e.offset = val.find("offset")->as_size();
-      e.bytes = val.find("bytes")->as_size();
-      total_bytes += e.bytes;
+      std::uint32_t gt_u32 = 0;
+      if (!RequireU32(val, "ggml_type", name, &gt_u32, error) ||
+          !RequireU64(val, "offset", name, &e.offset, error) ||
+          !RequireU64(val, "bytes", name, &e.bytes, error)) {
+        return nullptr;
+      }
+      e.ggml_type = static_cast<int>(gt_u32);
+      const json::Value* dims_v = val.find("dims");
+      if (!dims_v || !dims_v->is_array() || dims_v->items().empty()) {
+        Fail(error, "hy4 halotq: raw tensor '" + name + "' missing dims array");
+        return nullptr;
+      }
+      for (const auto& d : dims_v->items()) {
+        if (!d.is_number() || d.as_double() <= 0.0 ||
+            std::floor(d.as_double()) != d.as_double()) {
+          Fail(error, "hy4 halotq: raw tensor '" + name + "' invalid dim value");
+          return nullptr;
+        }
+        e.dims.push_back(static_cast<std::uint64_t>(d.as_double()));
+      }
+      std::uint64_t exp_bytes = 0;
+      if (!ExpectedGgmlBytes(e.ggml_type, e.dims, name, &exp_bytes, error)) {
+        return nullptr;
+      }
+      if (e.bytes != exp_bytes) {
+        Fail(error, "hy4 halotq: raw tensor '" + name + "' bytes mismatch: expected " +
+                        std::to_string(exp_bytes) + ", got " +
+                        std::to_string(e.bytes));
+        return nullptr;
+      }
+      if (e.offset > std::numeric_limits<std::uint64_t>::max() - e.bytes) {
+        Fail(error, "hy4 halotq: raw tensor '" + name + "' offset+bytes overflow");
+        return nullptr;
+      }
+      shard_ranges[sidx].push_back({e.offset, e.offset + e.bytes, name});
+      if (!AddU64(total_bytes, e.bytes, &total_bytes)) {
+        Fail(error, "hy4 halotq: total resident bytes overflow uint64");
+        return nullptr;
+      }
+    } else {
+      Fail(error, "hy4 halotq: tensor '" + name + "' unknown kind '" + kind + "'");
+      return nullptr;
     }
-    table.emplace(name, std::move(e));
+    if (!table.emplace(name, std::move(e)).second) {
+      Fail(error, "hy4 halotq: duplicate tensor '" + name + "'");
+      return nullptr;
+    }
+  }
+  if (total_bytes == 0) {
+    Fail(error, "hy4 halotq: invalid total resident bytes");
+    return nullptr;
   }
 
-  // Open every .htq shard via ReadOnlyMappedFile and attach Gufo's O_DIRECT
-  // pinned async WeightUpload pipeline (same path as GGUF loading).
+  // Open every .htq shard via ReadOnlyMappedFile, validate shard bounds and
+  // range non-overlap, and compute a content-bound prompt-cache identity.
   std::vector<platform::ReadOnlyMappedFile> mapped_shards;
   std::vector<core::GgufMappedRegion> regions;
   mapped_shards.reserve(shard_names.size());
   regions.reserve(shard_names.size());
-  for (const std::string& sname : shard_names) {
+  const json::Value* manifest_shards = manifest.find("shards");
+
+  for (std::size_t sidx = 0; sidx < shard_names.size(); ++sidx) {
+    const std::string& sname = shard_names[sidx];
     const std::filesystem::path spath = dir / sname;
     std::string map_err;
     auto mapped = platform::ReadOnlyMappedFile::Open(spath, &map_err);
     if (!mapped.valid()) {
       Fail(error, "hy4 halotq: cannot map " + spath.string() + ": " + map_err);
       return nullptr;
+    }
+    const std::uint64_t ssize = static_cast<std::uint64_t>(mapped.size());
+    if (manifest_shards && manifest_shards->is_object()) {
+      if (const json::Value* sm = manifest_shards->find(sname);
+          sm && sm->is_object() && sm->find("bytes")) {
+        std::uint64_t expected_sz = 0;
+        if (!RequireU64(*sm, "bytes", sname, &expected_sz, error)) {
+          return nullptr;
+        }
+        if (expected_sz != ssize) {
+          Fail(error, "hy4 halotq: shard '" + sname + "' size mismatch: expected " +
+                          std::to_string(expected_sz) + ", got " +
+                          std::to_string(ssize));
+          return nullptr;
+        }
+      }
+    }
+    auto& ranges = shard_ranges[sidx];
+    std::sort(ranges.begin(), ranges.end(),
+              [](const ShardRange& a, const ShardRange& b) {
+                return a.start < b.start;
+              });
+    for (std::size_t r_i = 0; r_i < ranges.size(); ++r_i) {
+      if (ranges[r_i].end > ssize) {
+        Fail(error, "hy4 halotq: range '" + ranges[r_i].label +
+                        "' exceeds shard '" + sname + "' bounds (" +
+                        std::to_string(ranges[r_i].end) + " > " +
+                        std::to_string(ssize) + ")");
+        return nullptr;
+      }
+      if (r_i > 0 && ranges[r_i].start < ranges[r_i - 1].end) {
+        Fail(error, "hy4 halotq: overlapping ranges in shard '" + sname +
+                        "': '" + ranges[r_i - 1].label + "' and '" +
+                        ranges[r_i].label + "'");
+        return nullptr;
+      }
     }
     core::GgufMappedRegion reg;
     reg.data = mapped.data();
@@ -226,6 +511,53 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     reg.source_path = spath;
     mapped_shards.push_back(std::move(mapped));
     regions.push_back(std::move(reg));
+  }
+
+  // Content-bound identity: hashes manifest text + config_gguf + engram_gguf +
+  // sorted per-shard metadata/samples so changing weights with identical layout
+  // always invalidates disk prompt caches without rereading ~75 GiB at startup.
+  {
+    crypto::Sha256Hasher id_hash;
+    auto feed_str = [&](const std::string& s) {
+      const std::uint64_t len = s.size();
+      id_hash.Update({reinterpret_cast<const std::uint8_t*>(&len), sizeof(len)});
+      id_hash.Update({reinterpret_cast<const std::uint8_t*>(s.data()), s.size()});
+    };
+    feed_str("halotq-identity-v2");
+    feed_str(manifest_text);
+    feed_str(core::GgufIdentityHex(r));
+    feed_str(engram_identity);
+    std::vector<std::size_t> order(shard_names.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return shard_names[a] < shard_names[b];
+    });
+    constexpr std::size_t kSampleBytes = 4096;
+    for (std::size_t sidx : order) {
+      const std::string& sname = shard_names[sidx];
+      const auto* base = static_cast<const std::uint8_t*>(regions[sidx].data);
+      const std::size_t sz = regions[sidx].size;
+      feed_str(sname);
+      const std::uint64_t sz64 = sz;
+      id_hash.Update({reinterpret_cast<const std::uint8_t*>(&sz64), sizeof(sz64)});
+      if (manifest_shards && manifest_shards->is_object()) {
+        if (const json::Value* sm = manifest_shards->find(sname);
+            sm && sm->is_object()) {
+          feed_str(sm->member_str("sha256"));
+        }
+      }
+      if (base && sz > 0) {
+        const std::size_t n0 = std::min(kSampleBytes, sz);
+        id_hash.Update({base, n0});
+        if (sz > kSampleBytes * 2) {
+          id_hash.Update({base + (sz / 2 - kSampleBytes / 2), kSampleBytes});
+        }
+        if (sz > kSampleBytes) {
+          id_hash.Update({base + (sz - kSampleBytes), kSampleBytes});
+        }
+      }
+    }
+    m->halotq_identity_ = id_hash.FinishHex();
   }
 
   gufo::hip::WeightAllocator alloc(total_bytes);
@@ -289,6 +621,23 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     return true;
   };
 
+  auto check_moe_exps = [&](const Tensor& t, const std::string& name) -> bool {
+    if (t.type == kTypeHaloTq) {
+      if (t.halotq.experts != c.n_expert || t.halotq.in != c.n_ff_exp ||
+          t.halotq.out != c.n_ff_exp) {
+        return Fail(error, "hy4 halotq: MoE tensor '" + name +
+                               "' shape mismatch (got experts=" +
+                               std::to_string(t.halotq.experts) + ", out=" +
+                               std::to_string(t.halotq.out) + ", in=" +
+                               std::to_string(t.halotq.in) + ", expected " +
+                               std::to_string(c.n_expert) + "x" +
+                               std::to_string(c.n_ff_exp) + "x" +
+                               std::to_string(c.n_ff_exp) + ")");
+      }
+    }
+    return true;
+  };
+
   auto blk = [](std::uint32_t i, const char* name) {
     return "blk." + std::to_string(i) + "." + name;
   };
@@ -334,8 +683,11 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
            get(blk(i, "ffn_routed_down.weight"), true, &l.routed_down) &&
            get(blk(i, "ffn_routed_up.weight"), true, &l.routed_up) &&
            get(blk(i, "ffn_gate_exps.weight"), true, &l.gate_exps) &&
+           check_moe_exps(l.gate_exps, blk(i, "ffn_gate_exps.weight")) &&
            get(blk(i, "ffn_up_exps.weight"), true, &l.up_exps) &&
+           check_moe_exps(l.up_exps, blk(i, "ffn_up_exps.weight")) &&
            get(blk(i, "ffn_down_exps.weight"), true, &l.down_exps) &&
+           check_moe_exps(l.down_exps, blk(i, "ffn_down_exps.weight")) &&
            get(blk(i, "ffn_gate_shexp.weight"), true, &l.gate_shexp) &&
            get(blk(i, "ffn_up_shexp.weight"), true, &l.up_shexp) &&
            get(blk(i, "ffn_down_shexp.weight"), true, &l.down_shexp);

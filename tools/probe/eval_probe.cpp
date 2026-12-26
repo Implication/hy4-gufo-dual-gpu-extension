@@ -175,55 +175,105 @@ int main(int argc, char** argv) {
       std::unordered_map<std::string, std::vector<double>> hess;
       std::unordered_map<std::string, std::uint64_t> counts;
       std::uint64_t moe_tokens = 0;
+      bool failed = false;
+      std::string err_msg;
 
-      void EnsureDH(std::size_t elems) {
+      void RecordFail(const std::string& msg) {
+        if (!failed) {
+          failed = true;
+          err_msg = msg;
+        }
+      }
+
+      bool EnsureDH(std::size_t elems) {
         if (elems > dH_cap) {
-          if (dH) (void)hipFree(dH);
-          (void)hipMalloc(&dH, elems * sizeof(float));
+          if (dH) {
+            (void)hipFree(dH);
+            dH = nullptr;
+            dH_cap = 0;
+          }
+          const hipError_t he = hipMalloc(&dH, elems * sizeof(float));
+          if (he != hipSuccess) {
+            RecordFail(std::string("hipMalloc failed: ") + hipGetErrorString(he));
+            return false;
+          }
           dH_cap = elems;
         }
         if (hTmp.size() < elems) hTmp.resize(elems);
+        return true;
       }
 
       void AccumGram(const std::string& key, const void* x_dev, bool is_f16,
                      std::uint32_t rows, std::uint32_t cols,
                      std::uint32_t blk_size, hipStream_t st) {
-        (void)hipblasSetStream(blas, st);
+        if (failed) return;
+        if (hipblasSetStream(blas, st) != HIPBLAS_STATUS_SUCCESS) {
+          RecordFail("hipblasSetStream failed for " + key);
+          return;
+        }
         const std::uint32_t n_blk = cols / blk_size;
         const std::size_t blk_elems = std::size_t{blk_size} * blk_size;
-        EnsureDH(blk_elems);
+        if (!EnsureDH(blk_elems)) return;
         auto& acc = hess[key];
         if (acc.empty()) acc.assign(n_blk * blk_elems, 0.0);
-        counts[key] += rows;
         const float one = 1.0f, zero = 0.0f;
         const hipDataType dt = is_f16 ? HIP_R_16F : HIP_R_32F;
         const std::size_t elem_b = is_f16 ? 2 : 4;
         for (std::uint32_t b = 0; b < n_blk; ++b) {
           const void* ptr =
               static_cast<const std::uint8_t*>(x_dev) + std::size_t{b} * blk_size * elem_b;
-          (void)hipblasGemmEx(blas, HIPBLAS_OP_N, HIPBLAS_OP_T,
-                              static_cast<int>(blk_size), static_cast<int>(blk_size),
-                              static_cast<int>(rows), &one,
-                              ptr, dt, static_cast<int>(cols),
-                              ptr, dt, static_cast<int>(cols),
-                              &zero, dH, HIP_R_32F, static_cast<int>(blk_size),
-                              HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
-          (void)hipMemcpyAsync(hTmp.data(), dH, blk_elems * sizeof(float),
-                               hipMemcpyDeviceToHost, st);
-          (void)hipStreamSynchronize(st);
+          if (hipblasGemmEx(blas, HIPBLAS_OP_N, HIPBLAS_OP_T,
+                            static_cast<int>(blk_size), static_cast<int>(blk_size),
+                            static_cast<int>(rows), &one,
+                            ptr, dt, static_cast<int>(cols),
+                            ptr, dt, static_cast<int>(cols),
+                            &zero, dH, HIP_R_32F, static_cast<int>(blk_size),
+                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) !=
+              HIPBLAS_STATUS_SUCCESS) {
+            RecordFail("hipblasGemmEx failed for " + key);
+            return;
+          }
+          const hipError_t cpy_e = hipMemcpyAsync(
+              hTmp.data(), dH, blk_elems * sizeof(float), hipMemcpyDeviceToHost, st);
+          if (cpy_e != hipSuccess) {
+            RecordFail(std::string("hipMemcpyAsync failed for ") + key + ": " +
+                       hipGetErrorString(cpy_e));
+            return;
+          }
+          const hipError_t syn_e = hipStreamSynchronize(st);
+          if (syn_e != hipSuccess) {
+            RecordFail(std::string("hipStreamSynchronize failed for ") + key +
+                       ": " + hipGetErrorString(syn_e));
+            return;
+          }
           double* dst = acc.data() + std::size_t{b} * blk_elems;
-          for (std::size_t i = 0; i < blk_elems; ++i) dst[i] += hTmp[i];
+          for (std::size_t i = 0; i < blk_elems; ++i) {
+            if (!std::isfinite(hTmp[i])) {
+              RecordFail("non-finite Gram entry in " + key);
+              return;
+            }
+            dst[i] += hTmp[i];
+          }
         }
+        counts[key] += rows;
       }
     } cs;
     cs.dir = calib_dir;
     cs.n_expert_used = model->config().n_expert_used;
-    (void)hipblasCreate(&cs.blas);
+    if (prompt.empty()) {
+      std::fprintf(stderr, "calib capture failed: prompt has 0 tokens\n");
+      return 1;
+    }
+    if (hipblasCreate(&cs.blas) != HIPBLAS_STATUS_SUCCESS) {
+      std::fprintf(stderr, "calib capture failed: hipblasCreate failed\n");
+      return 1;
+    }
 
     auto tap = [](void* user, int layer, hy4::CalibPoint pt, const void* data,
                   const std::int32_t* ids, const float* route_w,
                   std::uint32_t rows, std::uint32_t cols, hipStream_t st) {
       auto* s = static_cast<CalibState*>(user);
+      if (s->failed) return;
       char pfx[32];
       if (layer >= 0) std::snprintf(pfx, sizeof(pfx), "layer_%02d", layer);
       else std::snprintf(pfx, sizeof(pfx), "head");
@@ -259,25 +309,38 @@ int main(int argc, char** argv) {
           std::vector<std::uint16_t> hLat(std::size_t{rows} * cols);
           std::vector<std::int32_t> hIds32(slots);
           std::vector<float> hRw(slots);
-          (void)hipMemcpyAsync(hLat.data(), data, lat_bytes, hipMemcpyDeviceToHost, st);
-          (void)hipMemcpyAsync(hIds32.data(), ids, slots * 4, hipMemcpyDeviceToHost, st);
-          (void)hipMemcpyAsync(hRw.data(), route_w, slots * 4, hipMemcpyDeviceToHost, st);
-          (void)hipStreamSynchronize(st);
+          if (hipMemcpyAsync(hLat.data(), data, lat_bytes, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipMemcpyAsync(hIds32.data(), ids, slots * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipMemcpyAsync(hRw.data(), route_w, slots * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipStreamSynchronize(st) != hipSuccess) {
+            s->RecordFail("HIP copy/sync failed on MoE capture " + std::string(pfx));
+            return;
+          }
           std::vector<std::int16_t> hIds16(slots);
-          for (std::size_t i = 0; i < slots; ++i)
+          for (std::size_t i = 0; i < slots; ++i) {
+            if (!std::isfinite(hRw[i])) {
+              s->RecordFail("non-finite routing weight on " + std::string(pfx));
+              return;
+            }
             hIds16[i] = static_cast<std::int16_t>(hIds32[i]);
-          std::ofstream(s->dir + "/" + pfx + "_moe_lat.f16",
-                        std::ios::binary | std::ios::app)
-              .write(reinterpret_cast<const char*>(hLat.data()),
-                     static_cast<std::streamsize>(lat_bytes));
-          std::ofstream(s->dir + "/" + pfx + "_moe_ids.i16",
-                        std::ios::binary | std::ios::app)
-              .write(reinterpret_cast<const char*>(hIds16.data()),
-                     static_cast<std::streamsize>(slots * 2));
-          std::ofstream(s->dir + "/" + pfx + "_moe_rw.f32",
-                        std::ios::binary | std::ios::app)
-              .write(reinterpret_cast<const char*>(hRw.data()),
-                     static_cast<std::streamsize>(slots * 4));
+          }
+          auto append_checked = [&](const std::string& path, const void* buf,
+                                    std::size_t nbytes) -> bool {
+            std::ofstream os(path, std::ios::binary | std::ios::app);
+            os.write(reinterpret_cast<const char*>(buf),
+                     static_cast<std::streamsize>(nbytes));
+            os.flush();
+            if (!os.good()) {
+              s->RecordFail("write failed: " + path);
+              return false;
+            }
+            return true;
+          };
+          if (!append_checked(s->dir + "/" + pfx + "_moe_lat.f16", hLat.data(), lat_bytes) ||
+              !append_checked(s->dir + "/" + pfx + "_moe_ids.i16", hIds16.data(), slots * 2) ||
+              !append_checked(s->dir + "/" + pfx + "_moe_rw.f32", hRw.data(), slots * 4)) {
+            return;
+          }
           if (layer == 1) s->moe_tokens += rows;
           break;
         }
@@ -294,22 +357,35 @@ int main(int argc, char** argv) {
     }
 
     const std::uint32_t chunk_len = 2048;
-    const std::size_t n_chunks = prompt.size() / chunk_len;
+    const std::size_t n_chunks = (prompt.size() + chunk_len - 1) / chunk_len;
     const auto ct0 = std::chrono::steady_clock::now();
     for (std::size_t ch = 0; ch < n_chunks; ++ch) {
-      auto s = model->CreateSession(chunk_len + 16, &error);
+      const std::size_t off = ch * chunk_len;
+      const std::size_t len = std::min<std::size_t>(chunk_len, prompt.size() - off);
+      auto s = model->CreateSession(static_cast<std::uint32_t>(len + 16), &error);
       if (!s) {
         std::fprintf(stderr, "calib session failed: %s\n", error.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
         return 1;
       }
       s->SetCalibTap(tap, &cs);
-      std::span<const std::int32_t> span(prompt.data() + ch * chunk_len, chunk_len);
+      std::span<const std::int32_t> span(prompt.data() + off, len);
       if (!s->Evaluate(span, nullptr, false, &error, true)) {
         std::fprintf(stderr, "calib evaluate failed: %s\n", error.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
         return 1;
       }
-      std::fprintf(stderr, "calib chunk %zu/%zu done (%.1f s)\n", ch + 1, n_chunks,
-                   Seconds(ct0, std::chrono::steady_clock::now()));
+      if (cs.failed) {
+        std::fprintf(stderr, "calib tap failed on chunk %zu/%zu: %s\n",
+                     ch + 1, n_chunks, cs.err_msg.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
+      std::fprintf(stderr, "calib chunk %zu/%zu (%zu toks) done (%.1f s)\n",
+                   ch + 1, n_chunks, len, Seconds(ct0, std::chrono::steady_clock::now()));
     }
 
     // Flush normalized (divided by token count) FP32 dense Hessians to disk!
@@ -317,9 +393,17 @@ int main(int argc, char** argv) {
       const double inv = 1.0 / std::max<double>(1.0, static_cast<double>(cs.counts[name]));
       std::vector<float> out(acc.size());
       for (std::size_t i = 0; i < acc.size(); ++i) out[i] = static_cast<float>(acc[i] * inv);
-      std::ofstream(calib_dir + "/" + name, std::ios::binary)
-          .write(reinterpret_cast<const char*>(out.data()),
-                 static_cast<std::streamsize>(out.size() * sizeof(float)));
+      const std::string out_path = calib_dir + "/" + name;
+      std::ofstream os(out_path, std::ios::binary);
+      os.write(reinterpret_cast<const char*>(out.data()),
+               static_cast<std::streamsize>(out.size() * sizeof(float)));
+      os.flush();
+      if (!os.good()) {
+        std::fprintf(stderr, "calib write failed: %s\n", out_path.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
     }
     if (cs.dH) (void)hipFree(cs.dH);
     (void)hipblasDestroy(cs.blas);

@@ -1765,17 +1765,30 @@ __global__ void Route(const float* logits, const float* bias, int32_t* ids, floa
       if (sel[e] == best) atomicMax(&picked, (int32_t)(n_experts - 1 - e));  // lowest index wins
     }
     __syncthreads();
-    const int32_t e = (int32_t)n_experts - 1 - picked;
-    if (threadIdx.x == 0) {
-      ids[(uint64_t)t * k + s] = e;
-      weights[(uint64_t)t * k + s] = prob[e];
-      sel[e] = -INFINITY;
+    const int32_t raw_e = (picked >= 0) ? ((int32_t)n_experts - 1 - picked) : -1;
+    if (raw_e < 0 || (uint32_t)raw_e >= n_experts) {
+      // All-NaN or otherwise unselectable scores: emit a defined in-range expert ID
+      // with zero routing weight so downstream kernels never access out of bounds.
+      const int32_t fallback_e = (int32_t)(s % n_experts);
+      if (threadIdx.x == 0) {
+        ids[(uint64_t)t * k + s] = fallback_e;
+        weights[(uint64_t)t * k + s] = 0.0f;
+        sel[fallback_e] = -INFINITY;
+      }
+    } else {
+      const float pe = isfinite(prob[raw_e]) ? prob[raw_e] : 0.0f;
+      if (threadIdx.x == 0) {
+        ids[(uint64_t)t * k + s] = raw_e;
+        weights[(uint64_t)t * k + s] = pe;
+        sel[raw_e] = -INFINITY;
+      }
+      sum += pe;
     }
-    sum += prob[e];
     __syncthreads();
   }
   if (threadIdx.x < k) {
     float w = weights[(uint64_t)t * k + threadIdx.x];
+    if (!isfinite(w)) w = 0.0f;
     if (norm) w /= fmaxf(sum, 6.103515625e-5f);
     weights[(uint64_t)t * k + threadIdx.x] = w * scale;
   }
