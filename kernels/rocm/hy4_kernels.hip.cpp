@@ -234,9 +234,10 @@ __global__ void HcMix(const float* h, const float* fn, float* partial, uint32_t 
 // token groups).
 template<uint32_t T, uint32_t NM, bool kPost = false>
 __global__ void __launch_bounds__(kBlock)
-    HcMixTokens(float* h, const float* fn, float* partial, uint32_t flat,
-                uint32_t n, const float* y = nullptr,
-                const float* post = nullptr, uint32_t hc = 0,
+    HcMixTokens(float* __restrict__ h, const float* __restrict__ fn,
+                float* __restrict__ partial, uint32_t flat, uint32_t n,
+                const float* __restrict__ y = nullptr,
+                const float* __restrict__ post = nullptr, uint32_t hc = 0,
                 uint32_t dim = 0) {
   constexpr uint32_t kValues = T * (NM + 1);
   __shared__ float scratch[kValues][kBlock / 32];
@@ -246,20 +247,47 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t lo = blockIdx.x * per;
   const uint32_t hi = min(flat, lo + per);
   float mix[T][NM + 1] = {};  // [NM] is the sum of squares
+  const bool fast_slice =
+      kPost && per == kBlock && (dim & (kBlock - 1)) == 0 && dim != 0;
+  const uint32_t fast_sps = fast_slice ? (dim / kBlock) : 1u;
+  const uint32_t fast_stream = fast_slice ? (blockIdx.x / fast_sps) : 0u;
+  const uint32_t fast_col0 =
+      fast_slice ? (blockIdx.x - fast_stream * fast_sps) * kBlock : 0u;
   for (uint32_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     float f[NM];
 #pragma unroll
     for (uint32_t m = 0; m < NM; ++m)
       f[m] = fn[(uint64_t)m * flat + i];
+    uint32_t stream = 0, col = 0;
+    if constexpr (kPost) {
+      if (fast_slice) {
+        stream = fast_stream;
+        col = fast_col0 + threadIdx.x;
+      } else {
+        stream = i / dim;
+        col = i - stream * dim;
+      }
+    }
+    float hv[T], yv[T], pv[T];
+#pragma unroll
+    for (uint32_t tt = 0; tt < T; ++tt) {
+      if (tt < nt) {
+        const uint32_t t = t0 + tt;
+        hv[tt] = h[(uint64_t)t * flat + i];
+        if constexpr (kPost) {
+          yv[tt] = y[(uint64_t)t * dim + col];
+          pv[tt] = post[(uint64_t)t * hc + stream];
+        }
+      }
+    }
 #pragma unroll
     for (uint32_t tt = 0; tt < T; ++tt) {
       if (tt >= nt)
         break;
-      float v = h[(uint64_t)(t0 + tt) * flat + i];
+      float v = hv[tt];
       if constexpr (kPost) {
-        const uint32_t t = t0 + tt, stream = i / dim;
-        v = v + y[(uint64_t)t * dim + (i - stream * dim)] *
-                    post[(uint64_t)t * hc + stream];
+        const uint32_t t = t0 + tt;
+        v = v + yv[tt] * pv[tt];
         h[(uint64_t)t * flat + i] = v;
       }
       mix[tt][NM] += v * v;
@@ -285,8 +313,10 @@ __global__ void __launch_bounds__(kBlock)
     if (tt >= nt)
       continue;
     float total = 0.0f;
-    for (uint32_t w = 0; w < warps; ++w)
-      total += scratch[j][w];
+#pragma unroll
+    for (uint32_t w = 0; w < kBlock / 32; ++w)
+      if (w < warps)
+        total += scratch[j][w];
     partial[((uint64_t)(t0 + tt) * kHcSlices + blockIdx.x) * (kHcMaxMix + 1) +
             m] = total;
   }
@@ -3552,7 +3582,7 @@ int hy4_hc_pre(const float* h, const float* fn, const float* scale,
   if (!partial)
     return 1;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   const dim3 groups(kHcSlices, (n + kTok - 1) / kTok);
   if (n >= kTok && n_mix == 8)
     HcMixTokens<kTok, 8><<<groups, kBlock, 0, stream>>>(
@@ -3576,7 +3606,7 @@ int hy4_hc_post_pre(const float* y, const float* post_prev, float* h,
   if (n == 0)
     return 0;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   if (n < kTok || (n_mix != 8 && n_mix != 4) || hc > 8) {
     if (int rc = hy4_hc_post(y, h, post_prev, h, n, hc, dim, stream))
       return rc;
@@ -3612,7 +3642,7 @@ int hy4_hc_post_pre_norm(const float* y, const float* post_prev, float* h,
   if (!partial)
     return 1;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   const dim3 groups(kHcSlices, (n + kTok - 1) / kTok);
   if (y) {
     if (n >= kTok && n_mix == 8) {
