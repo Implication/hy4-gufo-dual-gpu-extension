@@ -113,7 +113,7 @@ void TestDenseMode(int v, int step_bits, rocm::HaloTqScratch& sc,
   rocm::HaloTqWeights w{dCodes, dScales, K, N, 1, v, step_bits};
 
   std::normal_distribution<float> nd(0.0F, 1.0F);
-  for (std::uint32_t M : {1U, 4U, 16U, 130U}) {
+  for (std::uint32_t M : {1U, 4U, 16U, 24U, 64U, 130U}) {
     std::vector<float> hX(static_cast<std::size_t>(M) * K);
     for (auto& f : hX) f = nd(rng);
     std::vector<std::int8_t> hXq;
@@ -154,7 +154,8 @@ void TestDenseMode(int v, int step_bits, rocm::HaloTqScratch& sc,
 
   CHECK_HIP(hipFree(dCodes));
   CHECK_HIP(hipFree(dScales));
-  std::printf("  Dense V=%d StepBits=%d [M=1,4,16,130] OK\n", v, step_bits);
+  std::printf("  Dense V=%d StepBits=%d (%ux%u) [M=1,4,16,24,64,130] OK\n", v,
+              step_bits, N, K);
 }
 
 void HostMoeSlotRef(const float* latent_row, int exp_id, float route_w,
@@ -564,7 +565,8 @@ int main() {
   TestDenseMode(1, 3, sc, st);
   TestDenseMode(1, 4, sc, st);
   TestDenseMode(1, 5, sc, st);
-  TestDenseMode(1, 5, sc, st, 256, 1024);  // Exercises M=1 Split-K=8 path (wo shape)
+  TestDenseMode(1, 5, sc, st, 256, 1024);   // Split-K GEMV/Verify + 128x64 Prefill (wo shape)
+  TestDenseMode(1, 5, sc, st, 8192, 256);   // Standard GEMV/Verify + 128x256 Prefill (qb shape)
   TestDenseRow16vs17Guard(sc, st);
   TestRouterAllNaNSafety(st);
 
