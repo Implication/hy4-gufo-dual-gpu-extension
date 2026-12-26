@@ -390,12 +390,12 @@ __device__ __forceinline__ void GemvBody(
       auto* xsh = reinterpret_cast<__half*>(xs);
       const int blocks = chunk / 8;
       const float norm_sign = fmt::kHadamardNorm * SignOfLane();
-      for (int task = wave; task < R * blocks; task += kWaves) {
+      for (int task = wave; task < nrows * blocks; task += kWaves) {
         const int r = task / blocks;
         const int blk = task - r * blocks;
         const int c = (a0 + c0) * 16 + blk * 128 + lane * 4;
         float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-        if (r < nrows) {
+        {
           const std::uint32_t row =
               slot_list != nullptr ? static_cast<std::uint32_t>(slot_list[r])
                                    : (row0 + r);
@@ -443,33 +443,56 @@ __device__ __forceinline__ void GemvBody(
       }
     }
     __syncthreads();
-    for (int t0 = c0; t0 < c0 + chunk; t0 += kRing) {
+    const auto run_tiles = [&]<int LiveR>() {
+      for (int t0 = c0; t0 < c0 + chunk; t0 += kRing) {
 #pragma unroll
-      for (int f = 0; f < kRing; ++f) {
-        const int t = t0 + f;
-        const std::uint32_t w0 = ring[f][0];
-        const std::uint32_t w1 = ring[f][1];
-        const std::uint32_t w2 = ring[f][2];
-        load(t + kRing, ring[f]);
-        __half2 P[4];
-        DecodeLane<K>(w0, w1, w2, win.shift, P);
+        for (int f = 0; f < kRing; ++f) {
+          const int t = t0 + f;
+          const std::uint32_t w0 = ring[f][0];
+          const std::uint32_t w1 = ring[f][1];
+          const std::uint32_t w2 = ring[f][2];
+          load(t + kRing, ring[f]);
+          __half2 P[4];
+          DecodeLane<K>(w0, w1, w2, win.shift, P);
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-          const std::uint32_t* xr = xs + (r * chunk + (t - c0)) * 8;
-          std::uint32_t xa = xr[q];
-          std::uint32_t xb = xr[4 + q];
-          const __half2 ha = *reinterpret_cast<__half2*>(&xa);
-          const __half2 hb = *reinterpret_cast<__half2*>(&xb);
-          acc[r][0] = Dot2(P[0], ha, acc[r][0]);
-          acc[r][0] = Dot2(P[1], hb, acc[r][0]);
-          acc[r][1] = Dot2(P[2], ha, acc[r][1]);
-          acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+          for (int r = 0; r < LiveR; ++r) {
+            const std::uint32_t* xr = xs + (r * chunk + (t - c0)) * 8;
+            std::uint32_t xa = xr[q];
+            std::uint32_t xb = xr[4 + q];
+            const __half2 ha = *reinterpret_cast<__half2*>(&xa);
+            const __half2 hb = *reinterpret_cast<__half2*>(&xb);
+            acc[r][0] = Dot2(P[0], ha, acc[r][0]);
+            acc[r][0] = Dot2(P[1], hb, acc[r][0]);
+            acc[r][1] = Dot2(P[2], ha, acc[r][1]);
+            acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+          }
         }
       }
+    };
+    if constexpr (R > 4 && R <= 16) {
+      if (nrows <= 1)
+        run_tiles.template operator()<1>();
+      else if (nrows <= 2)
+        run_tiles.template operator()<2>();
+      else if (nrows <= 4)
+        run_tiles.template operator()<4>();
+      else
+        run_tiles.template operator()<R>();
+    } else if constexpr (R == 4) {
+      if (nrows <= 1)
+        run_tiles.template operator()<1>();
+      else if (nrows <= 2)
+        run_tiles.template operator()<2>();
+      else
+        run_tiles.template operator()<4>();
+    } else {
+      run_tiles.template operator()<R>();
     }
   }
 #pragma unroll
   for (int r = 0; r < R; ++r) {
+    if (r >= nrows)
+      break;
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
       float v = acc[r][c];
@@ -487,6 +510,8 @@ __device__ __forceinline__ void GemvBody(
     if (q == 0) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
+        if (r >= nrows)
+          break;
         sums[r * 128 + col] = acc[r][0];
         sums[r * 128 + col + 8] = acc[r][1];
       }
@@ -594,8 +619,34 @@ struct GroupArgs {
   int count;
 };
 
+/// Fast zero-spill 2-job dense group kernel when both jobs share K (covers
+/// MatVecPair: q_a+kv_a, gate_shexp+up_shexp, etc. with 0 B scratch!).
+template<int K, int R>
+__global__ void __launch_bounds__(kBlockThreads) Exl3GemvGroupDense2Kernel(
+    LinearArgs j0, LinearArgs j1, unsigned start1, unsigned g0, unsigned g1) {
+  __shared__ std::uint32_t xs[kStageWords];
+  __shared__ unsigned last_split;
+  constexpr int kRing = (R == 1) ? 4 : kNarrowRing;
+  if (blockIdx.x < start1) {
+    unsigned local = blockIdx.x;
+    const unsigned group = local % g0;
+    local /= g0;
+    const unsigned split = local % static_cast<unsigned>(j0.splits);
+    const unsigned zb = local / static_cast<unsigned>(j0.splits);
+    GemvBody<K, R, kRing>(j0, group, split, zb, g0, xs, last_split);
+  } else {
+    unsigned local = blockIdx.x - start1;
+    const unsigned group = local % g1;
+    local /= g1;
+    const unsigned split = local % static_cast<unsigned>(j1.splits);
+    const unsigned zb = local / static_cast<unsigned>(j1.splits);
+    GemvBody<K, R, kRing>(j1, group, split, zb, g1, xs, last_split);
+  }
+}
+
 /// Dense jobs share each decoded tile across R rows; expert jobs take one
-/// row per block.
+/// row per block. Uses static job dispatch to avoid dynamic array indexing of
+/// the by-value GroupArgs struct (which previously spilled 736 B to scratch).
 template<int R>
 __global__ void __launch_bounds__(kBlockThreads)
     Exl3GemvGroupKernel(GroupArgs g) {
@@ -604,42 +655,52 @@ __global__ void __launch_bounds__(kBlockThreads)
   int j = 0;
   while (j + 1 < g.count && blockIdx.x >= g.start[j + 1])
     ++j;
-  const LinearArgs& a = g.job[j];
-  const unsigned groups = g.groups[j];
-  unsigned local = blockIdx.x - g.start[j];
-  const unsigned group = local % groups;
-  local /= groups;
-  const unsigned split = local % static_cast<unsigned>(a.splits);
-  const unsigned zb = local / static_cast<unsigned>(a.splits);
-  const auto body = [&]<int K>() {
-    if (a.ids != nullptr)
-      GemvBody<K, 1, 8>(a, group, split, zb, groups, xs, last_split);
-    else
-      GemvBody<K, R, R == 1 ? 4 : kNarrowRing>(a, group, split, zb, groups, xs,
-                                               last_split);
+  const auto run_job = [&](const LinearArgs& a, unsigned start_j,
+                           unsigned groups, int kj) {
+    unsigned local = blockIdx.x - start_j;
+    const unsigned group = local % groups;
+    local /= groups;
+    const unsigned split = local % static_cast<unsigned>(a.splits);
+    const unsigned zb = local / static_cast<unsigned>(a.splits);
+    const auto body = [&]<int K>() {
+      if (a.ids != nullptr)
+        GemvBody<K, 1, 8>(a, group, split, zb, groups, xs, last_split);
+      else
+        GemvBody<K, R, R == 1 ? 4 : kNarrowRing>(a, group, split, zb, groups,
+                                                 xs, last_split);
+    };
+    switch (kj) {
+      case 2:
+        body.template operator()<2>();
+        break;
+      case 3:
+        body.template operator()<3>();
+        break;
+      case 4:
+        body.template operator()<4>();
+        break;
+      case 5:
+        body.template operator()<5>();
+        break;
+      case 6:
+        body.template operator()<6>();
+        break;
+      case 7:
+        body.template operator()<7>();
+        break;
+      default:
+        body.template operator()<8>();
+        break;
+    }
   };
-  switch (g.k[j]) {
-    case 2:
-      body.template operator()<2>();
-      break;
-    case 3:
-      body.template operator()<3>();
-      break;
-    case 4:
-      body.template operator()<4>();
-      break;
-    case 5:
-      body.template operator()<5>();
-      break;
-    case 6:
-      body.template operator()<6>();
-      break;
-    case 7:
-      body.template operator()<7>();
-      break;
-    default:
-      body.template operator()<8>();
-      break;
+  if (j == 0) {
+    run_job(g.job[0], g.start[0], g.groups[0], g.k[0]);
+  } else if (j == 1) {
+    run_job(g.job[1], g.start[1], g.groups[1], g.k[1]);
+  } else if (j == 2) {
+    run_job(g.job[2], g.start[2], g.groups[2], g.k[2]);
+  } else {
+    run_job(g.job[3], g.start[3], g.groups[3], g.k[3]);
   }
 }
 
@@ -1523,9 +1584,9 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                                : experts || n == 1 ? 1
                                : n <= 2            ? 2
                                : n <= 4            ? 4
-                               : n > static_cast<std::uint32_t>(kExl3GemvRows)
-                                   ? static_cast<int>(kExl3GemvWideRows)
-                                   : static_cast<int>(kExl3GemvRows);
+                               : n <= 8            ? 8
+                               : n <= 16           ? 16
+                                                   : static_cast<int>(kExl3GemvWideRows);
     switch (w.k) {
       case 2:
         LaunchGemv<2>(a, rows_per_block, stream);
@@ -1698,6 +1759,43 @@ bool Exl3LinearGroup(const Exl3Job* jobs, int count, const Exl3Scratch& scratch,
   if (partial > scratch.partial_elems ||
       (done > 0 && (scratch.done == nullptr || done > scratch.done_elems)))
     return false;
+  if (count == 2 && g.job[0].ids == nullptr && g.job[1].ids == nullptr &&
+      g.k[0] == g.k[1]) {
+    auto launch2 = [&]<int K>() {
+      switch (R) {
+        case 1:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 1>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        case 2:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 2>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        case 4:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 4>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        default:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 8>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+      }
+    };
+    switch (g.k[0]) {
+      case 2: launch2.template operator()<2>(); break;
+      case 3: launch2.template operator()<3>(); break;
+      case 4: launch2.template operator()<4>(); break;
+      case 5: launch2.template operator()<5>(); break;
+      case 6: launch2.template operator()<6>(); break;
+      case 7: launch2.template operator()<7>(); break;
+      default: launch2.template operator()<8>(); break;
+    }
+    return hipGetLastError() == hipSuccess;
+  }
   switch (R) {
     case 1:
       hipLaunchKernelGGL(Exl3GemvGroupKernel<1>, dim3(blocks),
