@@ -350,7 +350,7 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 a3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA0, kB0)));
       const u32 p01 = __builtin_amdgcn_perm(a1, a0, 0x00000400U);
       const u32 p23 = __builtin_amdgcn_perm(a3, a2, 0x00000400U);
-      lds_tile[StIdx * 33 + lane] =
+      lds_tile[StIdx * 32 + (lane ^ ((StIdx & 7) << 2))] =
           __builtin_amdgcn_perm(p23, p01, 0x05040100U);
     };
     emit_row.template operator()<0>();
@@ -414,7 +414,8 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 a3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA0, kB0)));
       const u32 pa01 = __builtin_amdgcn_perm(a1, a0, 0x00000400U);
       const u32 pa23 = __builtin_amdgcn_perm(a3, a2, 0x00000400U);
-      lds_tile[(st_i * 2) * 33 + lane] =
+      const int r0 = st_i * 2;
+      lds_tile[r0 * 32 + (lane ^ ((r0 & 7) << 2))] =
           __builtin_amdgcn_perm(pa23, pa01, 0x05040100U);
 
       const u32 b0 = static_cast<u32>(ByteSumCentered(MadU24(s0, kA1, kB1)));
@@ -423,7 +424,8 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 b3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA1, kB1)));
       const u32 pb01 = __builtin_amdgcn_perm(b1, b0, 0x00000400U);
       const u32 pb23 = __builtin_amdgcn_perm(b3, b2, 0x00000400U);
-      lds_tile[(st_i * 2 + 1) * 33 + lane] =
+      const int r1 = r0 + 1;
+      lds_tile[r1 * 32 + (lane ^ ((r1 & 7) << 2))] =
           __builtin_amdgcn_perm(pb23, pb01, 0x05040100U);
     }
     return;
@@ -490,7 +492,8 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 a3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA0, kB0)));
       const u32 p01 = __builtin_amdgcn_perm(a1, a0, 0x00000400U);
       const u32 p23 = __builtin_amdgcn_perm(a3, a2, 0x00000400U);
-      lds_tile[st_i * 33 + lane] = __builtin_amdgcn_perm(p23, p01, 0x05040100U);
+      lds_tile[st_i * 32 + (lane ^ ((st_i & 7) << 2))] =
+          __builtin_amdgcn_perm(p23, p01, 0x05040100U);
     } else {
       const u32 a0 = static_cast<u32>(ByteSumCentered(MadU24(s0, kA0, kB0)));
       const u32 a1 = static_cast<u32>(ByteSumCentered(MadU24(s1, kA0, kB0)));
@@ -498,7 +501,8 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 a3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA0, kB0)));
       const u32 pa01 = __builtin_amdgcn_perm(a1, a0, 0x00000400U);
       const u32 pa23 = __builtin_amdgcn_perm(a3, a2, 0x00000400U);
-      lds_tile[(st_i * 2) * 33 + lane] =
+      const int r0 = st_i * 2;
+      lds_tile[r0 * 32 + (lane ^ ((r0 & 7) << 2))] =
           __builtin_amdgcn_perm(pa23, pa01, 0x05040100U);
 
       const u32 b0 = static_cast<u32>(ByteSumCentered(MadU24(s0, kA1, kB1)));
@@ -507,7 +511,8 @@ __device__ __forceinline__ void DecodeRawTileToLds(
       const u32 b3 = static_cast<u32>(ByteSumCentered(MadU24(s3, kA1, kB1)));
       const u32 pb01 = __builtin_amdgcn_perm(b1, b0, 0x00000400U);
       const u32 pb23 = __builtin_amdgcn_perm(b3, b2, 0x00000400U);
-      lds_tile[(st_i * 2 + 1) * 33 + lane] =
+      const int r1 = r0 + 1;
+      lds_tile[r1 * 32 + (lane ^ ((r1 & 7) << 2))] =
           __builtin_amdgcn_perm(pb23, pb01, 0x05040100U);
     }
   }
@@ -874,7 +879,7 @@ __global__ void HaloTqVerifyWmma16Kernel(
     int K) {
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
 
-  __shared__ u32 lds_w[4][16][33];
+  __shared__ alignas(16) u32 lds_w[4][16][32];
 
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -907,7 +912,7 @@ __global__ void HaloTqVerifyWmma16Kernel(
       for (int ks = 0; ks < 8; ++ks) {
         const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
         const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
                                                        c, false);
       }
@@ -953,7 +958,7 @@ __global__ void __launch_bounds__(S * 32)
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
 
   union SharedMem {
-    u32 lds_w[S][16][33];
+    alignas(16) u32 lds_w[S][16][32];
     float partial[S][16][16];
   };
   __shared__ SharedMem smem;
@@ -987,8 +992,8 @@ __global__ void __launch_bounds__(S * 32)
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
       const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec =
-          *reinterpret_cast<const i32x4*>(&smem.lds_w[wave][l16][ks * 4]);
+      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
+          &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
       c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
                                                      c, false);
     }
@@ -1046,8 +1051,8 @@ __global__ void __launch_bounds__(256, 2)
                                   int K) {
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
 
-  __shared__ u32 lds_x[64][33];
-  __shared__ u32 lds_w[8][16][33];
+  __shared__ alignas(16) u32 lds_x[64][32];
+  __shared__ alignas(16) u32 lds_w[8][16][32];
   __shared__ float s_xs[64];
 
   const int tid = threadIdx.x;
@@ -1087,8 +1092,9 @@ __global__ void __launch_bounds__(256, 2)
 
   float acc[4][8] = {};
   for (int g = 0; g < n_groups; ++g) {
-    *reinterpret_cast<uint4*>(&lds_x[load_r][load_c]) = xv0;
-    *reinterpret_cast<uint4*>(&lds_x[load_r + 32][load_c]) = xv1;
+    const int sw_load_c = load_c ^ ((load_r & 7) << 2);
+    *reinterpret_cast<uint4*>(&lds_x[load_r][sw_load_c]) = xv0;
+    *reinterpret_cast<uint4*>(&lds_x[load_r + 32][sw_load_c]) = xv1;
     if (tid < 64) s_xs[tid] = xsv;
     DecodeRawTileToLds<V, StepBits>(raw_w, lane, &lds_w[wave][0][0]);
     LdsBarrier();
@@ -1118,12 +1124,12 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][ks * 4]);
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
+        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][(ks ^ (l16 & 7)) * 4]);
         c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
                                                         c0, false);
         if (has1) {
-          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][ks * 4]);
+          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][(ks ^ (l16 & 7)) * 4]);
           c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
                                                           c1, false);
         }
@@ -1177,8 +1183,8 @@ __global__ void __launch_bounds__(512, 2)
                                int K) {
   constexpr int B = (V == 1) ? (2 * StepBits) : StepBits;
 
-  __shared__ u32 lds_x[128][33];
-  __shared__ u32 lds_w[16][16][33];
+  __shared__ alignas(16) u32 lds_x[128][32];
+  __shared__ alignas(16) u32 lds_w[16][16][32];
   __shared__ float s_xs[128];
 
   const int tid = threadIdx.x;
@@ -1229,8 +1235,9 @@ __global__ void __launch_bounds__(512, 2)
 
   float acc[8][8] = {};
   for (int g = 0; g < n_groups; ++g) {
-    *reinterpret_cast<uint4*>(&lds_x[load_r][load_c]) = xv0;
-    *reinterpret_cast<uint4*>(&lds_x[load_r + 64][load_c]) = xv1;
+    const int sw_load_c = load_c ^ ((load_r & 7) << 2);
+    *reinterpret_cast<uint4*>(&lds_x[load_r][sw_load_c]) = xv0;
+    *reinterpret_cast<uint4*>(&lds_x[load_r + 64][sw_load_c]) = xv1;
     if (tid < 128) s_xs[tid] = xsv;
     DecodeRawTileToLds<V, StepBits>(raw_w, lane, &lds_w[wave][0][0]);
     LdsBarrier();
@@ -1261,12 +1268,12 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][ks * 4]);
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
+        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][(ks ^ (l16 & 7)) * 4]);
         c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
                                                         c0, false);
         if (has1) {
-          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][ks * 4]);
+          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][(ks ^ (l16 & 7)) * 4]);
           c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
                                                           c1, false);
         }
@@ -1563,7 +1570,7 @@ __global__ void HaloTqMoeGroupedVerifyWmmaKernel(
              : static_cast<int>(blockIdx.y);
   if (static_cast<std::uint32_t>(g_idx) >= tbl->n_groups) return;
 
-  __shared__ u32 lds_w[4][16][33];
+  __shared__ alignas(16) u32 lds_w[4][16][32];
   __shared__ std::int32_t s_slot[16];
   __shared__ std::int32_t s_xrow[16];
 
@@ -1614,7 +1621,7 @@ __global__ void HaloTqMoeGroupedVerifyWmmaKernel(
     for (int ks = 0; ks < 8; ++ks) {
       const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
       const i32x4 b_vec =
-          *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][ks * 4]);
+          *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
       c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
                                                      c, false);
     }
@@ -1673,8 +1680,8 @@ __global__ void __launch_bounds__(512, 2)
 
   union SharedMem {
     struct {
-      u32 x[128][33];     // 16,896 B
-      u32 w[16][16][33];  // 33,792 B
+      alignas(16) u32 x[128][32];     // 16,384 B
+      alignas(16) u32 w[16][16][32];  // 32,768 B
     } main;
     struct {
       float g[16][132];  // 8,448 B
@@ -1735,10 +1742,11 @@ __global__ void __launch_bounds__(512, 2)
 
   float acc[8][8] = {};
   for (int g = 0; g < n_groups; ++g) {
+    const int sw_load_c = load_c ^ ((load_r & 7) << 2);
     if (load_r < live_rows)
-      *reinterpret_cast<uint4*>(&smem.main.x[load_r][load_c]) = xv0;
+      *reinterpret_cast<uint4*>(&smem.main.x[load_r][sw_load_c]) = xv0;
     if (load_r + 64 < live_rows)
-      *reinterpret_cast<uint4*>(&smem.main.x[load_r + 64][load_c]) = xv1;
+      *reinterpret_cast<uint4*>(&smem.main.x[load_r + 64][sw_load_c]) = xv1;
     if (tid < live_rows) s_xs[tid] = xsv;
     DecodeRawTileToLds<V, StepBits>(raw_w, lane, &smem.main.w[wave][0][0]);
     LdsBarrier();
@@ -1767,15 +1775,16 @@ __global__ void __launch_bounds__(512, 2)
       i32x8 c1 = {};
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
+        const int sw_c = (ks ^ (l16 & 7)) * 4;
         const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&smem.main.w[wave][l16][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&smem.main.w[wave][l16][sw_c]);
         const i32x4 a0 =
-            *reinterpret_cast<const i32x4*>(&smem.main.x[xm0][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&smem.main.x[xm0][sw_c]);
         c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
                                                         c0, false);
         if (has1) {
           const i32x4 a1 =
-              *reinterpret_cast<const i32x4*>(&smem.main.x[xm1][ks * 4]);
+              *reinterpret_cast<const i32x4*>(&smem.main.x[xm1][sw_c]);
           c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
                                                           c1, false);
         }
@@ -1860,8 +1869,8 @@ __global__ void __launch_bounds__(512, 2)
 
   union SharedMem {
     struct {
-      u32 x[128][33];     // 16,896 B
-      u32 w[16][16][33];  // 33,792 B
+      alignas(16) u32 x[128][32];     // 16,384 B
+      alignas(16) u32 w[16][16][32];  // 32,768 B
     } main;
     float stage[16][260];  // 16,640 B
   };
@@ -1913,10 +1922,11 @@ __global__ void __launch_bounds__(512, 2)
 
   float acc[8][8] = {};
   for (int g = 0; g < n_groups; ++g) {
+    const int sw_load_c = load_c ^ ((load_r & 7) << 2);
     if (load_r < live_rows)
-      *reinterpret_cast<uint4*>(&smem.main.x[load_r][load_c]) = xv0;
+      *reinterpret_cast<uint4*>(&smem.main.x[load_r][sw_load_c]) = xv0;
     if (load_r + 64 < live_rows)
-      *reinterpret_cast<uint4*>(&smem.main.x[load_r + 64][load_c]) = xv1;
+      *reinterpret_cast<uint4*>(&smem.main.x[load_r + 64][sw_load_c]) = xv1;
     if (tid < live_rows) s_xs[tid] = xsv;
     DecodeRawTileToLds<V, StepBits>(raw_w, lane, &smem.main.w[wave][0][0]);
     LdsBarrier();
@@ -1945,15 +1955,16 @@ __global__ void __launch_bounds__(512, 2)
       i32x8 c1 = {};
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
+        const int sw_c = (ks ^ (l16 & 7)) * 4;
         const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&smem.main.w[wave][l16][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&smem.main.w[wave][l16][sw_c]);
         const i32x4 a0 =
-            *reinterpret_cast<const i32x4*>(&smem.main.x[xm0][ks * 4]);
+            *reinterpret_cast<const i32x4*>(&smem.main.x[xm0][sw_c]);
         c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
                                                         c0, false);
         if (has1) {
           const i32x4 a1 =
-              *reinterpret_cast<const i32x4*>(&smem.main.x[xm1][ks * 4]);
+              *reinterpret_cast<const i32x4*>(&smem.main.x[xm1][sw_c]);
           c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
                                                           c1, false);
         }
