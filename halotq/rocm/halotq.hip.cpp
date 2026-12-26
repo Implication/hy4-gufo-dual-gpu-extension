@@ -2147,7 +2147,10 @@ bool HaloTqDense(const HaloTqWeights& w, const float* x_f32,
       }
     } else {
       const std::uint32_t m_tiles_128 = (rows + 127U) / 128U;
-      if ((w.out / 256U) * m_tiles_128 < 32U) {
+      // 128x256 uses 49.7 KiB LDS (1 block/CU = 40 blocks/wave on gfx1151),
+      // so grids in [41..63] (notably wo 3072x16384 at M=512: 12x4 = 48 blocks)
+      // hit a severe 40+8 CU tail wave; use 64x128 (2 blocks/CU) below 64.
+      if ((w.out / 256U) * m_tiles_128 < 64U) {
         dim3 grid(w.out / 128U, (rows + 63U) / 64U);
         HaloTqWmmaPrefill64x128Kernel<V, StepBits><<<grid, 256, 0, stream>>>(
             x_i8, scratch.xs, w.codes, w.scales, y_f32, y_f16,
