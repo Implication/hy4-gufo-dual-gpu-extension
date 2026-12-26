@@ -652,6 +652,63 @@ __device__ __forceinline__ void AccumTileGemv(const u64 lo[4], const u32 hi[4],
   }
 }
 
+// Progressive butterfly wave32 reduction: collapses 16 outputs across 32 lanes
+// using DPP quad_perm (zero LDS/bpermute) for widths 1 & 2, then 3 shuffles
+// (16 total cross-lane ops vs 80 ds_bpermute_b32, plus coalesced loads/stores).
+__device__ __forceinline__ float DppQuadXor1(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xF,
+                                                 0xF, true));
+}
+
+__device__ __forceinline__ float DppQuadXor2(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xF,
+                                                 0xF, true));
+}
+
+__device__ __forceinline__ float Reduce16HalfWave(const float s[16], int lane) {
+  float t1[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float send = (lane & 1) ? s[2 * k] : s[2 * k + 1];
+    const float keep = (lane & 1) ? s[2 * k + 1] : s[2 * k];
+    t1[k] = keep + DppQuadXor1(send);
+  }
+  float t2[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float send = (lane & 2) ? t1[2 * k] : t1[2 * k + 1];
+    const float keep = (lane & 2) ? t1[2 * k + 1] : t1[2 * k];
+    t2[k] = keep + DppQuadXor2(send);
+  }
+  float t3[2];
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const float send = (lane & 4) ? t2[2 * k] : t2[2 * k + 1];
+    const float keep = (lane & 4) ? t2[2 * k + 1] : t2[2 * k];
+    t3[k] = keep + __shfl_xor(send, 4);
+  }
+  const float send = (lane & 8) ? t3[0] : t3[1];
+  const float keep = (lane & 8) ? t3[1] : t3[0];
+  return keep + __shfl_xor(send, 8);
+}
+
+// Returns full 32-lane sum of s[lane & 15] in every lane (coalesced on 0..15).
+__device__ __forceinline__ float Reduce16To16Lanes(const float s[16], int lane) {
+  const float half = Reduce16HalfWave(s, lane);
+  return half + __shfl_xor(half, 16);
+}
+
+// Returns full 32-lane sum of s0[lane] (lanes 0..15) and s1[lane-16] (lanes 16..31).
+__device__ __forceinline__ float Reduce32To32Lanes(const float s0[16],
+                                                   const float s1[16],
+                                                   int lane) {
+  const float h0 = Reduce16HalfWave(s0, lane);
+  const float h1 = Reduce16HalfWave(s1, lane);
+  const float send = (lane & 16) ? h0 : h1;
+  const float keep = (lane & 16) ? h1 : h0;
+  return keep + __shfl_xor(send, 16);
+}
+
 // =============================================================================
 // 3. M=1 Dense GEMV (standard + intra-workgroup Split-K=4 for low-N wide-K)
 // =============================================================================
@@ -702,19 +759,16 @@ __global__ void HaloTqGemvM1Kernel(const u32* __restrict__ w,
     }
   }
 
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    for (int step = 16; step > 0; step >>= 1) sum[i] += __shfl_xor(sum[i], step);
-    if (lane == 0) {
-      const std::size_t idx = static_cast<std::size_t>(t) * 16 + i;
-      float val = sum[i] * ws[idx];
-      if (gate_y) {
-        gate_y[idx] *= Sigmoid(val);
-      } else {
-        if (add) val += add[idx];
-        if (y_f32) y_f32[idx] = val;
-        if (y_f16) y_f16[idx] = __float2half_rn(val);
-      }
+  const float red = Reduce16To16Lanes(sum, lane);
+  if (lane < 16) {
+    const std::size_t idx = static_cast<std::size_t>(t) * 16 + lane;
+    float val = red * ws[idx];
+    if (gate_y) {
+      gate_y[idx] *= Sigmoid(val);
+    } else {
+      if (add) val += add[idx];
+      if (y_f32) y_f32[idx] = val;
+      if (y_f16) y_f16[idx] = __float2half_rn(val);
     }
   }
 }
@@ -789,17 +843,7 @@ __global__ void __launch_bounds__(S * 32)
     }
   }
 
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    for (int step = 16; step > 0; step >>= 1) {
-      sum0[i] += __shfl_xor(sum0[i], step);
-      sum1[i] += __shfl_xor(sum1[i], step);
-    }
-    if (lane == 0) {
-      partial[wave][i] = sum0[i];
-      partial[wave][16 + i] = sum1[i];
-    }
-  }
+  partial[wave][lane] = Reduce32To32Lanes(sum0, sum1, lane);
   __syncthreads();
 
   if (wave == 0) {
@@ -1104,10 +1148,9 @@ __global__ void HaloTqMoePairedGemvKernel(
 
   float* y = y_all + static_cast<std::size_t>(slot) * N;
   const int base = t * 16;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    for (int step = 16; step > 0; step >>= 1) sum[i] += __shfl_xor(sum[i], step);
-    if (lane == 0) y[base + i] = sum[i] * ws[base + i];
+  const float red = Reduce16To16Lanes(sum, lane);
+  if (lane < 16) {
+    y[base + lane] = red * ws[base + lane];
   }
 }
 
@@ -1154,33 +1197,41 @@ __global__ void HaloTqMoeSingle2TileKernel(
     const u32 a = x[col >> 2];
     const int corr = SuDot4(0x7E7E7E7EU, a, 0);
     const float sc = xs[g];
-    u64 lo[4];
-    u32 hi[4];
-    const uint2 next_prev = LoadColBitsGroup<B>(
-        p_rg + static_cast<std::size_t>(tin0) * (32 * B),
-        p_rg + static_cast<std::size_t>(pin0) * (32 * B), lane, lo[0], hi[0],
-        lo[1], hi[1], lo[2], hi[2], lo[3], hi[3]);
-    AccumTileGemv<V, StepBits>(lo, hi, a, corr, sc, sum0);
-    LoadColBitsGroupWithPrev<B>(
-        p_rg + static_cast<std::size_t>(tin1) * (32 * B), next_prev, lane,
-        lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], lo[3], hi[3]);
-    AccumTileGemv<V, StepBits>(lo, hi, a, corr, sc, sum1);
+    if constexpr (V == 2 && StepBits == 8) {
+      const uint2 old0 = *reinterpret_cast<const uint2*>(
+          p_rg + static_cast<std::size_t>(pin0) * (32 * 8) + (lane << 1));
+      const uint2 next_prev = LoadAndAccumB8WithPrev(
+          p_rg + static_cast<std::size_t>(tin0) * (32 * 8), old0, lane, a, corr,
+          sc, sum0);
+      LoadAndAccumB8WithPrev(p_rg + static_cast<std::size_t>(tin1) * (32 * 8),
+                             next_prev, lane, a, corr, sc, sum1);
+    } else if constexpr (V == 1 && StepBits == 5) {
+      const uint2 old0 = *reinterpret_cast<const uint2*>(
+          p_rg + static_cast<std::size_t>(pin0) * (32 * 10) + (lane << 1));
+      const uint2 next_prev = LoadAndAccum1D5WithPrev(
+          p_rg + static_cast<std::size_t>(tin0) * (32 * 10), old0, lane, a,
+          corr, sc, sum0);
+      LoadAndAccum1D5WithPrev(p_rg + static_cast<std::size_t>(tin1) * (32 * 10),
+                              next_prev, lane, a, corr, sc, sum1);
+    } else {
+      u64 lo[4];
+      u32 hi[4];
+      const uint2 next_prev = LoadColBitsGroup<B>(
+          p_rg + static_cast<std::size_t>(tin0) * (32 * B),
+          p_rg + static_cast<std::size_t>(pin0) * (32 * B), lane, lo[0], hi[0],
+          lo[1], hi[1], lo[2], hi[2], lo[3], hi[3]);
+      AccumTileGemv<V, StepBits>(lo, hi, a, corr, sc, sum0);
+      LoadColBitsGroupWithPrev<B>(
+          p_rg + static_cast<std::size_t>(tin1) * (32 * B), next_prev, lane,
+          lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], lo[3], hi[3]);
+      AccumTileGemv<V, StepBits>(lo, hi, a, corr, sc, sum1);
+    }
   }
 
   float* y = y_all + static_cast<std::size_t>(slot) * N;
   const int base0 = run * 256 + tin0 * 16;
-  const int base1 = base0 + 16;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    for (int step = 16; step > 0; step >>= 1) {
-      sum0[i] += __shfl_xor(sum0[i], step);
-      sum1[i] += __shfl_xor(sum1[i], step);
-    }
-    if (lane == 0) {
-      y[base0 + i] = sum0[i] * ws[base0 + i];
-      y[base1 + i] = sum1[i] * ws[base1 + i];
-    }
-  }
+  const float red = Reduce32To32Lanes(sum0, sum1, lane);
+  y[base0 + lane] = red * ws[base0 + lane];
 }
 
 // =============================================================================
