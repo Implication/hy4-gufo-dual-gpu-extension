@@ -551,11 +551,14 @@ __global__ void __launch_bounds__(kBlock)
 
 template<uint32_t HC, uint32_t kPer>
 __global__ void __launch_bounds__(kBlock)
-    HcApplyNormFast(const float* h, const float* partial, const float* scale,
-                    const float* base, float* x, float* out,
-                    const float* weight, float* post, uint32_t dim, float eps,
+    HcApplyNormFast(const float* __restrict__ h,
+                    const float* __restrict__ partial,
+                    const float* __restrict__ scale,
+                    const float* __restrict__ base, float* __restrict__ x,
+                    float* __restrict__ out, const float* __restrict__ weight,
+                    float* __restrict__ post, uint32_t dim, float eps,
                     float hc_eps, float magnitude,
-                    _Float16* out_half = nullptr) {
+                    _Float16* __restrict__ out_half = nullptr) {
   __shared__ float mix_s[kHcMaxMix + 1];
   __shared__ float pre_s[HC];
   __shared__ float scratch[32];
@@ -588,23 +591,29 @@ __global__ void __launch_bounds__(kBlock)
   float* xt = x ? x + (uint64_t)t * dim : nullptr;
   float xv[kPer];
 #pragma unroll
-  for (uint32_t r = 0; r < kPer; ++r) {
-    const uint32_t c = threadIdx.x + r * kBlock;
-    float acc = 0.0f;
-    if (c < dim) {
+  for (uint32_t r = 0; r < kPer; ++r)
+    xv[r] = 0.0f;
 #pragma unroll
-      for (uint32_t i = 0; i < HC; ++i)
-        acc += ht[(uint64_t)i * dim + c] * pre[i];
-      if (xt)
-        xt[c] = acc;
+  for (uint32_t i = 0; i < HC; ++i) {
+    const float p = pre[i];
+    const float* hs = ht + (uint64_t)i * dim;
+#pragma unroll
+    for (uint32_t r = 0; r < kPer; ++r) {
+      const uint32_t c = threadIdx.x + r * kBlock;
+      if (c < dim)
+        xv[r] += hs[c] * p;
     }
-    xv[r] = acc;
   }
   float ss = 0.0f;
 #pragma unroll
-  for (uint32_t r = 0; r < kPer; ++r)
-    if (threadIdx.x + r * kBlock < dim)
+  for (uint32_t r = 0; r < kPer; ++r) {
+    const uint32_t c = threadIdx.x + r * kBlock;
+    if (c < dim) {
+      if (xt)
+        xt[c] = xv[r];
       ss += xv[r] * xv[r];
+    }
+  }
   ss = BlockSum(ss, scratch);
   const float rscale = rsqrtf(ss / (float)dim + eps);
   float* yt = out ? out + (uint64_t)t * dim : nullptr;
