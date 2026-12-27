@@ -1779,6 +1779,103 @@ __global__ void AddBiasRows(float* x, const float* bias, uint32_t rows_per_token
 // ---------------------------------------------------------------- routing
 
 // One block per token, n_experts <= blockDim.x * 4.
+// One warp (32 lanes) per token for n_experts <= 512, k <= 32: all scores stay
+// in registers (16 experts/lane), zero LDS, zero workgroup barriers, bit-exact
+// lowest-index tie-breaking and NaN fallback matching Route().
+template<uint32_t kPer>
+__global__ void RouteWarp(const float* __restrict__ logits,
+                          const float* __restrict__ bias,
+                          int32_t* __restrict__ ids,
+                          float* __restrict__ weights, uint32_t n,
+                          uint32_t n_experts, uint32_t k, int norm,
+                          float scale) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (t >= n)
+    return;
+  const float* lrow = logits + (uint64_t)t * n_experts;
+  float prob[kPer];
+  float sel[kPer];
+  uint32_t alive = 0u;
+#pragma unroll
+  for (uint32_t r = 0; r < kPer; ++r) {
+    const uint32_t e = lane + r * 32u;
+    if (e < n_experts) {
+      const float p = Sigmoid(lrow[e]);
+      prob[r] = p;
+      sel[r] = p + (bias ? bias[e] : 0.0f);
+      alive |= (1u << r);
+    } else {
+      prob[r] = 0.0f;
+      sel[r] = -INFINITY;
+    }
+  }
+  float sum = 0.0f;
+  int32_t my_id = 0;
+  float my_w = 0.0f;
+  for (uint32_t s = 0; s < k; ++s) {
+    float best = -INFINITY;
+    int32_t best_e = -1;
+#pragma unroll
+    for (uint32_t r = 0; r < kPer; ++r) {
+      if (alive & (1u << r)) {
+        const float v = sel[r];
+        if (!isnan(v)) {
+          const int32_t e = (int32_t)(lane + r * 32u);
+          if (best_e < 0 || v > best || (v == best && e < best_e)) {
+            best = v;
+            best_e = e;
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ob = __shfl_xor(best, o);
+      const int32_t oe = __shfl_xor(best_e, o);
+      if (oe >= 0 && (best_e < 0 || ob > best || (ob == best && oe < best_e))) {
+        best = ob;
+        best_e = oe;
+      }
+    }
+    if (best_e < 0) {
+      const uint32_t fb = s % n_experts;
+      if ((fb & 31u) == lane)
+        alive &= ~(1u << (fb >> 5));
+      if (lane == s) {
+        my_id = (int32_t)fb;
+        my_w = 0.0f;
+      }
+    } else {
+      const uint32_t win_lane = (uint32_t)best_e & 31u;
+      const uint32_t win_r = (uint32_t)best_e >> 5;
+      float wp = 0.0f;
+      if (lane == win_lane) {
+#pragma unroll
+        for (uint32_t r = 0; r < kPer; ++r) {
+          if (r == win_r)
+            wp = prob[r];
+        }
+        alive &= ~(1u << win_r);
+      }
+      wp = __shfl(wp, (int)win_lane);
+      const float pe = isfinite(wp) ? wp : 0.0f;
+      sum += pe;
+      if (lane == s) {
+        my_id = best_e;
+        my_w = pe;
+      }
+    }
+  }
+  if (lane < k) {
+    float w = isfinite(my_w) ? my_w : 0.0f;
+    if (norm)
+      w /= fmaxf(sum, 6.103515625e-5f);
+    ids[(uint64_t)t * k + lane] = my_id;
+    weights[(uint64_t)t * k + lane] = w * scale;
+  }
+}
+
 __global__ void Route(const float* logits, const float* bias, int32_t* ids, float* weights, uint32_t n_experts,
                       uint32_t k, int norm, float scale) {
   extern __shared__ float rs[];
@@ -4127,6 +4224,17 @@ int hy4_route(const float* logits, const float* bias, int32_t* ids, float* weigh
   if (n == 0) return 0;
   if (k > kBlock || k > n_experts)
     return 1;
+  if (n >= 128 && n_experts <= 512 && k <= 32) {
+    const uint32_t warps_per_blk = 8u;
+    const uint32_t blocks = (n + warps_per_blk - 1) / warps_per_blk;
+    if (n_experts <= 256)
+      RouteWarp<8><<<blocks, warps_per_blk * 32u, 0, stream>>>(
+          logits, bias, ids, weights, n, n_experts, k, norm, scale);
+    else
+      RouteWarp<16><<<blocks, warps_per_blk * 32u, 0, stream>>>(
+          logits, bias, ids, weights, n, n_experts, k, norm, scale);
+    return Status();
+  }
   Route<<<n, kBlock, 2 * n_experts * sizeof(float), stream>>>(logits, bias, ids, weights, n_experts, k, norm,
                                                               scale);
   return Status();

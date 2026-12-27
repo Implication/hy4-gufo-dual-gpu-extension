@@ -1452,6 +1452,38 @@ void TestRoute() {
                      [&](int32_t x, int32_t y) { return tied[x] > tied[y]; });
     order.resize(kk);
     Expect(Host(ids, kk) == order, "route ties pick the lowest index");
+    // Batched warp fast path (n >= 128, ragged tail n = 130) must be
+    // bit-identical to single-row Route() on both tied and random rows.
+    const uint32_t nb = 130;
+    auto batch_logits = Random(nb * ne, -4, 4);
+    std::copy(tied.begin(), tied.end(), batch_logits.begin());
+    std::copy(tied.begin(), tied.end(),
+              batch_logits.begin() + (nb - 1) * (std::size_t)ne);
+    const auto b_bias = Random(ne, -0.2f, 0.2f);
+    float* db_logits = Device(batch_logits);
+    float* db_bias = Device(b_bias);
+    int32_t* b_ids = Device(std::vector<int32_t>(nb * kk));
+    float* b_w = Device(std::vector<float>(nb * kk));
+    Expect(hy4_route(db_logits, db_bias, b_ids, b_w, nb, ne, kk, 1, 2.5f,
+                     nullptr) == 0,
+           "route warp batch status");
+    const auto got_ids = Host(b_ids, nb * kk);
+    const auto got_w = Host(b_w, nb * kk);
+    for (uint32_t row : {0u, 7u, 64u, nb - 1}) {
+      int32_t* r_ids = Device(std::vector<int32_t>(kk));
+      float* r_w = Device(std::vector<float>(kk));
+      Expect(hy4_route(db_logits + (std::size_t)row * ne, db_bias, r_ids, r_w,
+                       1, ne, kk, 1, 2.5f, nullptr) == 0,
+             "route single ref status");
+      const auto ref_ids = Host(r_ids, kk);
+      const auto ref_w = Host(r_w, kk);
+      Expect(std::equal(ref_ids.begin(), ref_ids.end(),
+                        got_ids.begin() + (std::size_t)row * kk),
+             "route warp ids bit-identical");
+      Expect(std::equal(ref_w.begin(), ref_w.end(),
+                        got_w.begin() + (std::size_t)row * kk),
+             "route warp weights bit-identical");
+    }
   }
   Expect(hy4_route(nullptr, nullptr, nullptr, nullptr, 1, 8, 9, 1, 1.0f,
                    nullptr) != 0,
