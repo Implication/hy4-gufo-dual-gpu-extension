@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -150,6 +151,63 @@ void TestDenseMode(int v, int step_bits, rocm::HaloTqScratch& sc,
     }
     CHECK_HIP(hipFree(dX));
     CHECK_HIP(hipFree(dY));
+  }
+
+  // Speculative verify passes must compute what one-token decoding computes:
+  // every row of an M-row pass equals the same row run alone, bit for bit,
+  // for the plain, gated and added outputs.
+  {
+    constexpr std::uint32_t kRows = 16;
+    std::vector<float> hX(static_cast<std::size_t>(kRows) * K);
+    for (auto& f : hX) f = nd(rng);
+    std::vector<float> hSide(static_cast<std::size_t>(kRows) * N);
+    for (auto& f : hSide) f = nd(rng);
+    const std::size_t out_bytes = hSide.size() * 4;
+    float *dX = nullptr, *dY = nullptr, *dSide = nullptr;
+    CHECK_HIP(hipMalloc(&dX, hX.size() * 4));
+    CHECK_HIP(hipMalloc(&dY, out_bytes));
+    CHECK_HIP(hipMalloc(&dSide, out_bytes));
+    CHECK_HIP(hipMemcpy(dX, hX.data(), hX.size() * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dSide, hSide.data(), out_bytes, hipMemcpyHostToDevice));
+    enum Op { kPlain, kGate, kAdd };
+    for (const Op op : {kPlain, kGate, kAdd}) {
+      auto run = [&](std::uint32_t rows_per_pass) {
+        // The gated output multiplies in place, so it starts from hSide.
+        CHECK_HIP(hipMemcpy(dY, hSide.data(), out_bytes, hipMemcpyHostToDevice));
+        for (std::uint32_t r = 0; r < kRows; r += rows_per_pass) {
+          const std::uint32_t m = std::min(rows_per_pass, kRows - r);
+          float* y = dY + static_cast<std::size_t>(r) * N;
+          CHECK(rocm::HaloTqDense(
+                    w, dX + static_cast<std::size_t>(r) * K, nullptr,
+                    op == kGate ? nullptr : y, nullptr, m, false, sc, st,
+                    op == kGate ? y : nullptr,
+                    op == kAdd ? dSide + static_cast<std::size_t>(r) * N
+                               : nullptr),
+                "HaloTqDense (exactness) failed");
+        }
+        CHECK_HIP(hipStreamSynchronize(st));
+        std::vector<float> out(hSide.size());
+        CHECK_HIP(hipMemcpy(out.data(), dY, out_bytes, hipMemcpyDeviceToHost));
+        return out;
+      };
+      const std::vector<float> one = run(1);
+      for (const std::uint32_t m : {2U, 3U, 5U, 8U, 16U}) {
+        const std::vector<float> many = run(m);
+        if (std::memcmp(one.data(), many.data(), out_bytes) != 0) {
+          std::size_t bad = 0;
+          for (std::size_t i = 0; i < one.size(); ++i) bad += one[i] != many[i];
+          std::fprintf(stderr,
+                       "Dense (V=%d,S=%d,%ux%u) op=%d: %u-row pass differs "
+                       "from one-row passes in %zu of %zu outputs\n",
+                       v, step_bits, N, K, static_cast<int>(op), m, bad,
+                       one.size());
+          std::exit(1);
+        }
+      }
+    }
+    CHECK_HIP(hipFree(dX));
+    CHECK_HIP(hipFree(dY));
+    CHECK_HIP(hipFree(dSide));
   }
 
   CHECK_HIP(hipFree(dCodes));
@@ -408,26 +466,17 @@ void TestMoeCase(rocm::HaloTqScratch& sc, hipStream_t st, const char* label,
     CHECK_HIP(hipMemcpy(yPre.data(), dOutPre,
                         static_cast<std::size_t>(4 * used) * K * 4,
                         hipMemcpyDeviceToHost));
-    double max_vrow_rel = 0.0, vsq_err = 0.0, vsq_ref = 0.0;
-    for (std::uint32_t s = 0; s < 4 * used; ++s) {
-      double rsq = 0.0;
-      for (std::uint32_t c = 0; c < K; ++c) {
-        const std::size_t idx = static_cast<std::size_t>(s) * K + c;
-        CHECK(std::isfinite(yPre[idx]), "Non-finite value in MoE n=4 verify");
-        rsq += static_cast<double>(yDec[idx]) * static_cast<double>(yDec[idx]);
-      }
-      const double denom = std::max(1e-3, std::sqrt(rsq / K));
-      for (std::uint32_t c = 0; c < K; ++c) {
-        const std::size_t idx = static_cast<std::size_t>(s) * K + c;
-        const double d = static_cast<double>(std::fabs(yDec[idx] - yPre[idx]));
-        vsq_err += d * d;
-        vsq_ref += static_cast<double>(yDec[idx]) * static_cast<double>(yDec[idx]);
-        max_vrow_rel = std::max(max_vrow_rel, d / denom);
-      }
+    // Exact, as for the dense kernels: a verify pass must not move the logits.
+    std::size_t moe_bad = 0;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(4 * used) * K; ++i) {
+      CHECK(std::isfinite(yPre[i]), "Non-finite value in MoE n=4 verify");
+      moe_bad += yDec[i] != yPre[i];
     }
-    const double vrms_rel = std::sqrt(vsq_err / std::max(1e-12, vsq_ref));
-    CHECK(max_vrow_rel < 1e-2 && vrms_rel < 1e-3,
-          "MoE Verify n=4 vs n=1 diverged!");
+    if (moe_bad != 0) {
+      std::fprintf(stderr, "  [FAIL %s] n=4 verify differs from n=1 in %zu outputs\n",
+                   label, moe_bad);
+      std::exit(1);
+    }
     if (inject_invalid_ids) {
       for (std::uint32_t bad_s : {1U, 3U}) {
         for (std::uint32_t c = 0; c < K; ++c) {

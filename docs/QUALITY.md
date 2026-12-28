@@ -78,6 +78,20 @@ not a few hundredths. Quality itself is the perplexity in
 accepted, never the reply: on the same prompts it accepts 76% of drafts on
 code and 100% on copying, as on `Q4_K_M`.
 
+## HaloTQ verify passes (2026-12-27)
+
+Up to this date HaloTQ verify passes were close to one-token decoding, not
+equal to it: one-token kernels summed float parts per lane, verify kernels an
+exact integer per 128-column group. The 7e-8 difference at layer 0 grew through
+expert selection to 10.4 on one logit. Both now reduce each group in integers
+and add the groups in the same order. On Hy4.1-flash HaloTQ v3:
+
+| check | result |
+| --- | --- |
+| `hy4flash.halotq_ops`: dense passes of 2, 3, 5, 8 and 16 rows (plain, gated, added) and MoE passes of 4 rows against one-row passes | bit-identical |
+| `--passcheck 2`, `5`, `8`, 400-token context; `4`, `8`, 3,000-token context | 0 difference |
+| greedy replies with and without DFly2.1 (three prompts, 256 tokens) | identical |
+
 ## bartowski imatrix GGUF (`Q4_K_L`, 2026-12-06)
 
 [bartowski/Hy4-flash-GGUF](https://huggingface.co/bartowski/Hy4-flash-GGUF)
