@@ -18,7 +18,9 @@
 // --kl-divergence-base file (its tokens and log-probabilities) and reports
 // the KL divergence from it, the same-top-token rate and the perplexity;
 // --kl-decode BASE scores the same way with the scored half run as one-token
-// decoding passes. --keepcheck N verifies the prompt's last N tokens and
+// decoding passes. --kl-tokens FILE also writes one CSV row per scored token
+// (pos and token are those of the predicted token; nll is clamped as the
+// base file is). --keepcheck N verifies the prompt's last N tokens and
 // checks that after Keep the device draws from the kept row.
 
 #include <hip/hip_runtime.h>
@@ -109,6 +111,7 @@ int main(int argc, char** argv) {
   std::string calib_dir;
   std::uint32_t ppl = 0;
   std::string kl_path;
+  std::string kl_tokens_path;
   bool kl_decode = false;
   std::uint32_t passcheck = 0;
   std::uint32_t batchcheck = 0;
@@ -128,6 +131,7 @@ int main(int argc, char** argv) {
       calib_dir = argv[i + 1];
     else if (a == "--ppl") ppl = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
     else if (a == "--kl") kl_path = argv[i + 1];
+    else if (a == "--kl-tokens") kl_tokens_path = argv[i + 1];
     else if (a == "--kl-decode") {
       kl_path = argv[i + 1];
       kl_decode = true;
@@ -742,6 +746,11 @@ int main(int argc, char** argv) {
            nll_clamped = 0.0;
     std::size_t count = 0, same_top = 0;
     std::vector<double> logp(vocab);
+    std::ofstream per_token;
+    if (!kl_tokens_path.empty()) {
+      per_token.open(kl_tokens_path);
+      per_token << "chunk,pos,token,kl,nll,nll_base,same_top\n";
+    }
     for (std::int32_t ch = 0; ch < n_chunk; ++ch) {
       auto s = model->CreateSession(n_ctx, &error);
       if (!s) {
@@ -805,12 +814,22 @@ int main(int argc, char** argv) {
           sum_kl2 += kl * kl;
           chunk_kl += kl;
           same_top += top == top_base;
+          if (per_token.is_open()) {
+            per_token << ch << ',' << at + 1 << ',' << next << ',' << kl << ','
+                      << lse - std::max(row[next], mx - 16.0f) << ','
+                      << -(scale * q[next] + min_lp) << ','
+                      << (top == top_base) << '\n';
+          }
           ++count;
           ++chunk_n;
         }
       }
       std::printf("chunk %d: mean KL %.5f\n", ch, chunk_kl / static_cast<double>(chunk_n));
       std::fflush(stdout);
+    }
+    if (!kl_tokens_path.empty() && !per_token.flush()) {
+      std::fprintf(stderr, "cannot write %s\n", kl_tokens_path.c_str());
+      return 1;
     }
     const double mean = sum_kl / static_cast<double>(count);
     const double err = std::sqrt((sum_kl2 / static_cast<double>(count) - mean * mean) / static_cast<double>(count));
