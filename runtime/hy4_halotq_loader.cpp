@@ -1,7 +1,9 @@
 // Hy4 Flash HaloTQ zero-repack checkpoint loader:
 //   - Reads halotq.json manifest (canonical GGUF tensor names)
-//   - Reads model config from config_gguf (header-only metadata)
-//   - Opens disk-backed FP8 Engram table from engram_gguf (zero resident RAM)
+//   - Reads the model config from config.json, and the Engram hash tables from
+//     engram_index.safetensors
+//   - Opens the disk-backed Engram table from engram_gguf, a path relative to
+//     the checkpoint directory or absolute (zero resident RAM)
 //   - Uploads pre-packed run-group-contiguous .htq shards via Gufo's O_DIRECT
 //     pinned async WeightUpload pipeline (zero repacking)
 #include <hip/hip_runtime.h>
@@ -14,10 +16,10 @@
 #include <fstream>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
-#include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/json.hpp>
 #include <gufo/ext/platform/fs.hpp>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <limits>
 #include <memory>
@@ -27,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "exl3/pack.hpp"
 #include "halotq/format.hpp"
 #include "kernels/rocm/hy4_kernels.h"
 #include "runtime/hy4_config.hpp"
@@ -38,10 +41,26 @@ namespace gufo::models::hy4_flash {
 namespace {
 
 constexpr std::string_view kEngramTable = "per_layer_token_embd.weight";
+constexpr std::string_view kEngramIndex = "engram_index.safetensors";
 
 bool Fail(std::string* error, const std::string& what) {
   if (error) *error = what;
   return false;
+}
+
+/// Hashes a file's size and its first, middle and last 4 KiB.
+void HashSample(crypto::Sha256Hasher& hash, const std::uint8_t* data,
+                std::size_t size) {
+  constexpr std::size_t kSampleBytes = 4096;
+  const std::uint64_t size64 = size;
+  hash.Update({reinterpret_cast<const std::uint8_t*>(&size64), sizeof(size64)});
+  if (!data || size == 0)
+    return;
+  hash.Update({data, std::min(kSampleBytes, size)});
+  if (size > kSampleBytes * 2)
+    hash.Update({data + (size / 2 - kSampleBytes / 2), kSampleBytes});
+  if (size > kSampleBytes)
+    hash.Update({data + (size - kSampleBytes), kSampleBytes});
 }
 
 bool RequireU64(const json::Value& obj, const char* field,
@@ -230,11 +249,10 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     return nullptr;
   }
 
-  const std::string config_gguf = manifest.member_str("config_gguf");
   const std::string engram_gguf = manifest.member_str("engram_gguf");
   const json::Value* tensors_val = manifest.find("tensors");
-  if (config_gguf.empty() || !tensors_val || !tensors_val->is_object()) {
-    Fail(error, "hy4 halotq: halotq.json missing config_gguf or tensors");
+  if (!tensors_val || !tensors_val->is_object()) {
+    Fail(error, "hy4 halotq: halotq.json missing tensors");
     return nullptr;
   }
 
@@ -243,34 +261,61 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       max_context != 0 && max_context <= kWideContext ? kMaxChunk : 4096;
   m->shards_ = std::make_unique<Shards>();
 
-  // Open config_gguf for canonical Config + optional Engram shard.
-  core::GgufOpenOptions opts;
-  opts.allow_unsized_tensors = true;
-  m->shards_->trunk = core::GgufReader::OpenFile(config_gguf, error, opts);
-  if (!m->shards_->trunk) return nullptr;
-  const core::GgufReader& r = *m->shards_->trunk;
-  if (!ReadConfig(r, &m->config_, error)) return nullptr;
+  std::string index_error;
+  const auto index = exl3::Pack::Open(dir, &index_error, kEngramIndex);
+  if (!index) {
+    Fail(error, "hy4 halotq: " + index_error);
+    return nullptr;
+  }
+  if (!ReadConfigFromExl3(*index, &m->config_, &index_error)) {
+    Fail(error, "hy4 halotq: " + index_error);
+    return nullptr;
+  }
   const Config& c = m->config_;
 
-  // Open disk-backed FP8 Engram table (prefer explicit engram_gguf, else from
-  // config_gguf split).
+  // Open the disk-backed Engram table.
   std::string engram_identity;
   if (!c.engram_layers.empty()) {
-    const core::GgufReader* er = &r;
-    std::unique_ptr<core::GgufReader> extra_engram;
-    const auto* t = r.FindTensor(kEngramTable);
-    if (!t && !engram_gguf.empty()) {
-      extra_engram = core::GgufReader::OpenFile(engram_gguf, error, opts);
-      if (!extra_engram) return nullptr;
-      er = extra_engram.get();
-      t = er->FindTensor(kEngramTable);
+    if (engram_gguf.empty()) {
+      Fail(error, "hy4 halotq: halotq.json missing engram_gguf");
+      return nullptr;
     }
+    // operator/ keeps an absolute engram_gguf as it is.
+    const std::filesystem::path engram_path = dir / engram_gguf;
+    std::error_code ec;
+    if (!std::filesystem::exists(engram_path, ec)) {
+      Fail(error, "hy4 halotq: no Engram table at " + engram_path.string() +
+                      "; put the GGUF shard with " + std::string(kEngramTable) +
+                      " there, or set engram_gguf in halotq.json to its path");
+      return nullptr;
+    }
+    // Parsed from the mapping: GgufReader::OpenFile would also want the other
+    // shards of a split GGUF, and only this one is needed.
+    std::string map_error;
+    const auto engram =
+        platform::ReadOnlyMappedFile::Open(engram_path, &map_error);
+    if (!engram.valid()) {
+      Fail(error,
+           "hy4 halotq: cannot map " + engram_path.string() + ": " + map_error);
+      return nullptr;
+    }
+    core::GgufOpenOptions opts;
+    opts.allow_unsized_tensors = true;
+    const auto er =
+        core::GgufReader::OpenMemory(engram.data(), engram.size(), error, opts);
+    if (!er)
+      return nullptr;
+    const auto* t = er->FindTensor(kEngramTable);
     if (!t || t->dimensions.size() != 2 || t->dimensions[0] != c.engram_dim ||
         !t->data) {
       Fail(error, "hy4 halotq: missing per_layer_token_embd.weight");
       return nullptr;
     }
-    engram_identity = core::GgufIdentityHex(*er);
+    {
+      crypto::Sha256Hasher hash;
+      HashSample(hash, engram.data(), engram.size());
+      engram_identity = hash.FinishHex();
+    }
     const int etype = static_cast<int>(t->type);
     std::uint32_t row_bytes = 0;
     if (etype == HY4_TYPE_F8_E4M3) {
@@ -283,25 +328,17 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       return nullptr;
     }
     const auto* data = static_cast<const std::uint8_t*>(t->data);
-    const core::GgufMappedRegion* shard = nullptr;
-    for (const auto& region : er->GetMappedRegions()) {
-      const auto* first = static_cast<const std::uint8_t*>(region.data);
-      if (first && data >= first &&
-          data + t->dimensions[1] * row_bytes <= first + region.size) {
-        shard = &region;
-      }
-    }
-    if (!shard || !platform::FileValid(shard->file_descriptor)) {
-      Fail(error, "hy4 halotq: Engram shard has no valid file descriptor");
+    const std::uint64_t engram_offset =
+        static_cast<std::uint64_t>(data - engram.data());
+    if (t->dimensions[1] > (engram.size() - engram_offset) / row_bytes) {
+      Fail(error, "hy4 halotq: truncated Engram table " + engram_path.string());
       return nullptr;
     }
     m->engram_type_ = etype;
     m->engram_row_bytes_ = row_bytes;
-    m->engram_reader_ = EngramReader::Open(
-        shard->file_descriptor,
-        static_cast<std::uint64_t>(
-            data - static_cast<const std::uint8_t*>(shard->data)),
-        t->dimensions[1], row_bytes, error);
+    m->engram_reader_ =
+        EngramReader::Open(engram.PlatformHandle(), engram_offset,
+                           t->dimensions[1], row_bytes, error);
     if (!m->engram_reader_) return nullptr;
     m->engram_prime_inv_.resize(c.engram_primes.size(), 0);
     for (std::size_t i = 0; i < c.engram_primes.size(); ++i) {
@@ -513,9 +550,10 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     regions.push_back(std::move(reg));
   }
 
-  // Content-bound identity: hashes manifest text + config_gguf + engram_gguf +
-  // sorted per-shard metadata/samples so changing weights with identical layout
-  // always invalidates disk prompt caches without rereading ~75 GiB at startup.
+  // Content-bound identity: hashes manifest text + config.json + Engram index
+  // and table + sorted per-shard metadata/samples so changing weights with
+  // identical layout always invalidates disk prompt caches without rereading
+  // ~75 GiB at startup.
   {
     crypto::Sha256Hasher id_hash;
     auto feed_str = [&](const std::string& s) {
@@ -523,39 +561,27 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       id_hash.Update({reinterpret_cast<const std::uint8_t*>(&len), sizeof(len)});
       id_hash.Update({reinterpret_cast<const std::uint8_t*>(s.data()), s.size()});
     };
-    feed_str("halotq-identity-v2");
+    feed_str("halotq-identity-v3");
     feed_str(manifest_text);
-    feed_str(core::GgufIdentityHex(r));
+    feed_str(index->Identity());
     feed_str(engram_identity);
     std::vector<std::size_t> order(shard_names.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
       return shard_names[a] < shard_names[b];
     });
-    constexpr std::size_t kSampleBytes = 4096;
     for (std::size_t sidx : order) {
       const std::string& sname = shard_names[sidx];
       const auto* base = static_cast<const std::uint8_t*>(regions[sidx].data);
       const std::size_t sz = regions[sidx].size;
       feed_str(sname);
-      const std::uint64_t sz64 = sz;
-      id_hash.Update({reinterpret_cast<const std::uint8_t*>(&sz64), sizeof(sz64)});
       if (manifest_shards && manifest_shards->is_object()) {
         if (const json::Value* sm = manifest_shards->find(sname);
             sm && sm->is_object()) {
           feed_str(sm->member_str("sha256"));
         }
       }
-      if (base && sz > 0) {
-        const std::size_t n0 = std::min(kSampleBytes, sz);
-        id_hash.Update({base, n0});
-        if (sz > kSampleBytes * 2) {
-          id_hash.Update({base + (sz / 2 - kSampleBytes / 2), kSampleBytes});
-        }
-        if (sz > kSampleBytes) {
-          id_hash.Update({base + (sz - kSampleBytes), kSampleBytes});
-        }
-      }
+      HashSample(id_hash, base, sz);
     }
     m->halotq_identity_ = id_hash.FinishHex();
   }
