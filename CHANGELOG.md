@@ -24,6 +24,7 @@
   HaloTQ at `top_k` 40 without a drafter (E115).
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
 - **Tools:** `hy4_eval_probe` can write KL per token.
+- **Gufo:** pinned to `0b11fe10`, 122 commits after v0.45.0.
 
 ## 0.6.0 (2026-12-25)
 
