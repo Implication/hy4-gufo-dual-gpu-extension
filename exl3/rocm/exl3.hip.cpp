@@ -1892,6 +1892,21 @@ bool Exl3LinearGroup(const Exl3Job* jobs, int count, const Exl3Scratch& scratch,
   return hipGetLastError() == hipSuccess;
 }
 
+/// K slices of a dense GEMM. The attention output (8192 or 16384 inputs, 3072
+/// outputs: 24 blocks) leaves a tail wave on gfx1151's 20 WGPs in passes of one
+/// row tile, so it splits in two along K. This depends on the shape and the
+/// scratch alone, never on the rows: slices round differently from one sum, and
+/// a row's result must not depend on its pass. More slices, or slices of the
+/// other narrow projections, cost long passes more than they save short ones.
+static std::uint32_t GemmSplitK(const Exl3Weights& w,
+                                const Exl3Scratch& scratch) {
+  constexpr std::size_t kSplits = 2;
+  const bool split =
+      w.in >= 8192U && w.out <= 24U * 128U && scratch.partial != nullptr &&
+      kSplits * kExl3TransformedGemmRows * w.out <= scratch.partial_elems;
+  return split ? kSplits : 1U;
+}
+
 bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                     std::uint32_t x_div, const std::int32_t* ids,
                     std::uint32_t x_rows, float* y, std::uint32_t ldy,
@@ -1909,12 +1924,18 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
           : (rows + kExl3TransformedGemmRows - 1) / kExl3TransformedGemmRows;
   if (row_tiles == 0 || x_rows == 0)
     return true;
-  if (route.tiles == nullptr &&
-      static_cast<std::size_t>(x_rows) * w.in > scratch.xh_elems) {
+  const std::uint32_t split_k =
+      route.tiles == nullptr && out.gate == nullptr && out.next_suh == nullptr
+          ? GemmSplitK(w, scratch)
+          : 1U;
+  std::size_t fit = scratch.xh_elems / w.in;
+  if (split_k > 1U)
+    fit = std::min(fit, scratch.partial_elems /
+                            (static_cast<std::size_t>(split_k) * w.out));
+  if (route.tiles == nullptr && x_rows > fit) {
     // Dense rows run in chunks of whole tiles that fit the scratch.
-    const auto chunk = static_cast<std::uint32_t>(scratch.xh_elems / w.in /
-                                                  kExl3TransformedGemmRows *
-                                                  kExl3TransformedGemmRows);
+    const auto chunk = static_cast<std::uint32_t>(
+        fit / kExl3TransformedGemmRows * kExl3TransformedGemmRows);
     if (chunk == 0 || x_div != 1 || ids != nullptr)
       return false;
     for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
@@ -2138,31 +2159,6 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
   const std::uint32_t in_items = x_rows * (w.in / 128);
   hipLaunchKernelGGL(Exl3InputKernel, dim3((in_items + kWaves - 1) / kWaves),
                      dim3(kBlockThreads), 0, stream, in);
-  // Dense low-output-width shapes (e.g. wo 3072x16384 -> 24 blocks, wq_a ->
-  // 12 blocks, wkv_a -> 5 blocks) underfill gfx1151's 20 CUs and suffer severe
-  // tail waves at M=48..128. Split along K into scratch.partial and reduce
-  // deterministically in fixed split order (shape-dependent -> row-invariant).
-  std::uint32_t split_k = 1;
-  if (route.tiles == nullptr && out.gate == nullptr &&
-      out.next_suh == nullptr && scratch.partial != nullptr) {
-    const std::uint32_t bx = (w.out + 127U) / 128U;
-    const std::uint32_t total_xy = bx * row_tiles;
-    const std::uint32_t in_chunks = w.in / 64U;
-    std::uint32_t want = 1;
-    if (total_xy <= 24U && (w.in >= 8192U || total_xy <= 12U) &&
-        in_chunks >= 8U) {
-      want = 4;
-    } else if (total_xy <= 48U && in_chunks >= 8U) {
-      want = 2;
-    }
-    while (want > 1U &&
-           (in_chunks % want != 0U ||
-            static_cast<std::size_t>(want) * rows * w.out >
-                scratch.partial_elems)) {
-      want >>= 1;
-    }
-    split_k = want;
-  }
   Exl3GemmOut gemm_out = out;
   float* gemm_y = y;
   std::uint32_t gemm_ldy = ldy;

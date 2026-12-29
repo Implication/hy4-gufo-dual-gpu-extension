@@ -2364,6 +2364,20 @@ blocks now split K, with a fixed reduction order, and unfused kernels use a work
 With E111 and E112, uncached prompts of about 50, 70 and 2,900 tokens prefill 20%, 18% and 2.6% faster (157 → 188, 197 → 233,
 794 → 815 tok/s; one run each). Retained.
 
+**Correction (2026-12-30).** The number of slices depended on the rows of the pass, so a prompt's logits depended on how it was cut
+into passes: at a split at token 255, 5 of 257 top tokens changed (`--chunkcheck`). The release benchmark found it, as two users'
+greedy replies differed from the same requests alone. The number now depends on the shape only, which every pass length pays for:
+
+| `gufo bench`, tok/s | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| slices by rows (inexact) | 296 | 611 | 778 | 912 |
+| no slices | 277 | 597 | 776 | 900 |
+| attention output in two (retained) | 284 | 607 | 770 | 896 |
+| attention output in four | 287 | 602 | 765 | 892 |
+| every narrow projection in four or two | 296 | 607 | 756 | 863 |
+
+`hy4flash.exl3_ops` now compares prefixes of a dense GEMM bit for bit; it fails on the kernels before this correction.
+
 ## E114: Other EXL3 prefill variants (2026-12-26)
 
 - One or two wide loads per lane, spread with `ds_bpermute`: experts at 64 tokens 2,935 → 3,439 µs, attention output at 128

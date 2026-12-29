@@ -21,7 +21,7 @@
 - **EXL3 with a drafter:** rounds take 5 to 9% less time on Hy4.1 4 bpw. Two dense kernels no longer spill registers and are 3
   to 4 times faster in passes of 4 to 16 tokens (E111). With 4 users writing different texts on Hy4.1 the drafter
   does not slow EXL3 down (51.9 tok/s, 50.8 without it); Hy4 with `DFly2-B6` was not measured again.
-- **EXL3 prefill:** 20% faster on prompts of about 50 tokens and 3% on 2,900 (E111 to E113).
+- **EXL3 prefill:** faster, mostly on short prompts (E111 to E113).
 - **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
   HaloTQ at `top_k` 40 without a drafter (E115).
 - **Sampling with `top_p` and other filters:** `top_p` alone or with `min_p` usually avoids the full LM head now: 5 to 6% faster on

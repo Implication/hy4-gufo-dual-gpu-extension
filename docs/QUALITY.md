@@ -192,6 +192,10 @@ a drafter is loaded. `tool-native-schemas` does not apply: Hy4's call tags carry
 string-or-integer schema as a string, which `tool-untyped` covers. `logprobs` and `messages-image-counts` failed at first and
 led to two fixes (see the changelog). The suites that passed before those fixes were not run again on HaloTQ.
 
+After the EXL3 correction of 2026-12-30 ([E113](EXPERIMENTS.md#e113-split-k-for-narrow-exl3-dense-products-2026-12-26)),
+`logprobs`, `conversation`, `batch`, `long-context`, `cache-edits` and `cache` passed on EXL3, `--chunkcheck` gave 0 difference at
+splits after 100 and 255 of 512 tokens, and `--passcheck 16` was already exact.
+
 Hy4 Flash, earlier releases:
 
 Gufo's suites at `0a473ebf` (November 2026) against `gufo serve` of this build,
