@@ -3425,30 +3425,23 @@ uint32_t Blocks(uint64_t count, uint32_t cap = 4096) {
 
 namespace {
 
-/* Three workgroups with eight loads per thread in flight take the bandwidth
- * other kernels leave without slowing them: two are too slow to finish in
- * time, and four or more compete (E86). */
-constexpr int kReadAheadBlocks = 3;
+/* One word per 64-byte line and one load per thread in flight: the cache fills
+ * whole lines, and the pass's own kernels keep the memory pipeline. Four
+ * workgroups are the best or within 0.3% of it on every format (E124). */
+constexpr int kReadAheadBlocks = 4;
+constexpr uint64_t kReadAheadLine = 64;
 
 __global__ __launch_bounds__(256) void ReadAheadKernel(
-    const uint4* __restrict__ a, uint64_t a_count, const uint4* __restrict__ b,
-    uint64_t b_count, uint32_t* sink) {
-  constexpr int kLoads = 8;
+    const uint32_t* __restrict__ a, uint64_t a_lines,
+    const uint32_t* __restrict__ b, uint64_t b_lines, uint32_t* sink) {
   const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
   uint32_t acc = 0;
   for (int r = 0; r < 2; ++r) {
-    const uint4* p = r ? b : a;
-    const uint64_t n = r ? b_count : a_count;
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    for (; i + (kLoads - 1) * stride < n; i += kLoads * stride) {
-      uint4 v[kLoads];
-#pragma unroll
-      for (int k = 0; k < kLoads; ++k)
-        v[k] = p[i + k * stride];
-#pragma unroll
-      for (int k = 0; k < kLoads; ++k)
-        acc ^= v[k].x ^ v[k].w;
-    }
+    const uint32_t* p = r ? b : a;
+    const uint64_t n = r ? b_lines : a_lines;
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += stride)
+      acc ^= p[i * (kReadAheadLine / sizeof(uint32_t))];
   }
   /* Keeps the loads; sink is null. */
   if (acc == 0x9e3779b9u && sink)
@@ -4508,8 +4501,8 @@ int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
   if (a_bytes + b_bytes == 0)
     return 0;
   ReadAheadKernel<<<kReadAheadBlocks, 256, 0, stream>>>(
-      static_cast<const uint4*>(a), a_bytes / sizeof(uint4),
-      static_cast<const uint4*>(b), b_bytes / sizeof(uint4), nullptr);
+      static_cast<const uint32_t*>(a), a_bytes / kReadAheadLine,
+      static_cast<const uint32_t*>(b), b_bytes / kReadAheadLine, nullptr);
   return Status();
 }
 

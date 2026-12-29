@@ -23,6 +23,8 @@
 - **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
   HaloTQ at `top_k` 40 without a drafter (E115).
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
+- **Reading weights ahead:** a lighter kernel takes 1.3% less time per token on HaloTQ without a drafter, 1.5% on EXL3 and 0.6% on
+  `Q4_K_M` (E124). Passes of up to eight tokens now read ahead too: with DFly2.1, HaloTQ decodes about 2% faster (E125).
 - **Tools:** `hy4_eval_probe` can write KL per token.
 - **Gufo:** pinned to `0b11fe10`, 122 commits after v0.45.0.
 

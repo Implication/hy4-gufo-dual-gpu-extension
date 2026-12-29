@@ -1903,10 +1903,12 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
 
 namespace {
 
-// Weights read ahead in one-token passes while a layer's small kernels leave
-// memory idle (E86): the attention gate during the attention, the shared
+// Weights read ahead in decode passes while a layer's small kernels leave
+// memory idle (E86, E125): the attention gate during the attention, the shared
 // expert after it, the latent projection during routing, and the next layer's
-// query projections after the experts. Passes of more tokens gain nothing.
+// query projections after the experts. Passes of more than eight tokens were
+// not measured.
+constexpr std::uint32_t kReadAheadTokens = 8;
 constexpr std::uint64_t kReadAheadGate = std::uint64_t{16} << 20;
 constexpr std::uint64_t kReadAheadShared = std::uint64_t{8} << 20;
 constexpr std::uint64_t kReadAheadLatent = std::uint64_t{6} << 20;
@@ -2034,7 +2036,7 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   }
   if (c.has_indexer[il] && !IndexerProject(parts, il, n, error))
     return false;
-  if (!batched && n == 1)
+  if (!batched && n <= kReadAheadTokens)
     m.ReadAhead(kReadAheadGate, l.attn_gate);
   // Each session's rows: its cache, its keys and its selection.
   for (const Rows& part : parts) {
@@ -2079,7 +2081,7 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
       return false;
     if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
       return false;
-    if (n == 1 && il >= c.n_dense_lead)
+    if (n <= kReadAheadTokens && il >= c.n_dense_lead)
       m.ReadAhead(kReadAheadShared, l.gate_shexp, &l.up_shexp);
   }
   // Decode passes norm s.y in the next boundary (hy4_hc_decode).
@@ -2407,7 +2409,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
               error))
     return false;
-  const bool read_ahead = !batched && n == 1;
+  const bool read_ahead = !batched && n <= kReadAheadTokens;
   if (read_ahead)
     m.ReadAhead(kReadAheadLatent, l.routed_down);
   HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,

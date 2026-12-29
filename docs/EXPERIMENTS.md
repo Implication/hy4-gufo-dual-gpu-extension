@@ -129,6 +129,8 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E121 | HaloTQ without a GGUF of the model | retained |
 | E122 | Drafting with the target's noise, stricter stopping | retained |
 | E123 | The same noise for EXL3 draws | retained |
+| E124 | Read-ahead with one load per cache line | retained |
+| E125 | Read-ahead in passes of up to eight tokens | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2481,3 +2483,49 @@ EXL3 4 bpw with DFly2.1 at temperature 0.9, the same build with the drafter's no
 The prose replies are identical. In one of two agent runs 5 of 53 were not: the cache had dropped a checkpoint, so request 3 resumed from token 1,510
 instead of 1,627 and read its prompt in other pieces. The other run matched on all 53 and gives the interval. Verify passes are exact at
 4,139 tokens (`--passcheck 2`, `4`, `8`). Retained.
+
+## E124: Read-ahead with one load per cache line (2026-12-29)
+
+From Gufo #2556. The read-ahead of E86 loaded every byte, eight loads deep per thread, from three workgroups. It now loads one
+word per 64-byte line, one load at a time: the cache fills the whole line anyway. What is read ahead, and where, is unchanged.
+
+Variants alternated token by token in one `hy4_eval_probe` run on Hy4.1, 400-token prompt, 150 tokens each, median ms per token:
+
+| format | E86 | 3 workgroups | 4 | 5 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HaloTQ 4.0 bpw | 39.38 | 39.67 | **38.85** | 38.97 | 39.25 | 39.79 |
+| HaloTQ, second run | 39.40 | 39.68 | **38.87** | 38.98 | 39.25 | 39.82 |
+| EXL3 4.0 bpw | 41.68 | 41.08 | **41.07** | 41.44 | 41.81 | 42.33 |
+| `Q4_K_M` | 47.87 | 48.52 | 47.61 | **47.50** | 47.69 | 48.42 |
+
+Four workgroups take 1.3% less time on HaloTQ, 1.5% on EXL3 and 0.6% on `Q4_K_M`. This changes one-token passes only; E125 covers
+wider ones. Retained.
+
+## E125: Read-ahead in passes of up to eight tokens (2026-12-29)
+
+E86 read ahead in one-token passes only, as wider ones gained little with its kernel. With E124's they do gain. Verify passes
+over a fixed text on Hy4.1, variants in random order, 120 passes each on HaloTQ (second of two runs that agree) and 80 on the
+others. Mean ms per pass against no read-ahead, with twice the standard error:
+
+| tokens | HaloTQ 4.0 bpw | half the bytes | `Q4_K_M` | half | EXL3 4.0 bpw | half |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | -1.14 ± 0.02 | -1.37 ± 0.02 | -1.57 ± 0.03 | -1.11 ± 0.03 | -1.09 ± 0.05 | -0.91 ± 0.05 |
+| 2 | -1.25 ± 0.27 | -1.47 ± 0.28 | -1.63 ± 0.41 | -1.07 ± 0.42 | -0.89 ± 0.35 | -0.69 ± 0.36 |
+| 3 | -1.55 ± 0.32 | -1.25 ± 0.35 | -1.49 ± 0.58 | -1.13 ± 0.58 | -1.04 ± 0.55 | -0.53 ± 0.60 |
+| 4 | -1.54 ± 0.39 | -1.14 ± 0.41 | -1.94 ± 0.58 | -1.17 ± 0.51 | -0.83 ± 0.47 | -0.49 ± 0.49 |
+| 8 | -0.62 ± 0.49 | -0.50 ± 0.45 | -0.54 ± 0.64 | -0.49 ± 0.70 | not measured | |
+
+Each of the four places alone gains less than all together. The amounts of E86 stay for every format: half is better only on
+HaloTQ with one or two tokens. Passes of more than eight tokens were not measured and do not read ahead.
+
+HaloTQ with DFly2.1 through `gufo serve`, one user, greedy, 400 tokens, order old, new, new, old; "old" has neither E124 nor
+this change:
+
+| tok/s | old | new | |
+| --- | ---: | ---: | ---: |
+| prose | 28.22 | 28.85 | +2.2% |
+| code | 47.16 | 48.19 | +2.2% |
+| explanation | 39.24 | 40.11 | +2.2% |
+| Italian story | 26.39 | 26.85 | +1.8% |
+
+Replies are identical, and `--passcheck` 2, 4 and 8 are exact. Retained.
