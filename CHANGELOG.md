@@ -9,6 +9,8 @@
   needed (E121).
 - **HaloTQ drafting:** verify passes give exactly the logits of one-token decoding, so greedy replies are the same with and
   without a drafter (E120).
+- **HaloTQ decoding:** 1.6 to 1.8% faster with DFly2.1 and 0.8% without a drafter, from fused attention gate and expert
+  kernels (E127).
 - **Drafting on every format:** 5 to 11% faster on HaloTQ and `Q4_K_M` at temperature 0.9 and 2 to 10% on EXL3, with the same replies.
   The drafter now guesses with the target's own sampling noise and stops sooner when unsure, more so from three
   users on. The pause after rejected drafts is off for drafters with a confidence head (E122).
@@ -22,6 +24,11 @@
 - **EXL3 prefill:** 20% faster on prompts of about 50 tokens and 3% on 2,900 (E111 to E113).
 - **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
   HaloTQ at `top_k` 40 without a drafter (E115).
+- **Sampling with `top_p` and other filters:** `top_p` alone or with `min_p` usually avoids the full LM head now: 5 to 6% faster on
+  HaloTQ without a drafter. The drafter shares the sampling noise with filters too: 5 to 9% faster with DFly2.1 at temperature
+  0.7. EXL3 filters on the GPU (E128).
+- **Seeds with filters:** a request with `top_k`, `top_p` or `min_p` and a fixed seed gives another reply than in 0.6.0, and another
+  one again with `logprobs` on. The odds don't change (E128).
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
 - **HaloTQ prefill:** 8 to 10% faster at every prompt length, 1,074 tok/s at `pp2048` instead of 985. `Q4_K_M` gains 4 to 6% and
   EXL3 1 to 2%. Some values round differently, so a greedy reply can differ from earlier builds; perplexity does not change (E129).
