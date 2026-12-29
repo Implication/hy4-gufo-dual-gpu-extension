@@ -177,6 +177,23 @@ from the first layer on (KL 0.006, 2% of greedy tokens flipped;
 
 ## Functional suites
 
+Hy4.1 Flash for release 0.7.0 (2026-12-29), Gufo `0b11fe10`, `--context 32768 --sessions 2`, DFly2.1 and the vision sidecar:
+
+| format | suites | result |
+| --- | --- | --- |
+| HaloTQ 4.0bpw | `discovery`, `logprobs`, `messages-image-counts`, `responses`, `stops`, `conversation`, `image-inputs`, `image-count`, `tool-images`, `structured`, `tool-streaming`, `tool-untyped`, `reasoning-separator`, `reasoning-budget`, `tools`, `sampling-defaults`, `batch`, `long-context`, `state-edges`, `cache-edits`, `cache-depth`, `cache-shared-prefix`, `system-injection`, `cache` | passed |
+| HaloTQ 4.0bpw, no drafter | `state-edges`, `logprobs`, `conversation`, `reasoning-budget`, `batch` | passed |
+| EXL3 4.0bpw | `logprobs`, `messages-image-counts`, `conversation`, `image-inputs`, `tool-images`, `structured`, `tool-untyped`, `tools`, `batch`, `cache` | passed but `tool_images_two_calls`: the model answers `#FF0000,#0000FF` instead of `red,blue` |
+| `Q4_K_M` | the same ten | passed |
+
+Some limits in the suites do not fit Hy4.1 and were raised: it reasons past the token caps of `tool-streaming`, `reasoning-budget`
+and one case of `tools`, and a 128-pixel image takes 22 tokens where `image-count` expects at least 64. `state-edges` was told that
+a drafter is loaded. `tool-native-schemas` does not apply: Hy4's call tags carry no value type, so Gufo reads `42` under a
+string-or-integer schema as a string, which `tool-untyped` covers. `logprobs` and `messages-image-counts` failed at first and
+led to two fixes (see the changelog). The suites that passed before those fixes were not run again on HaloTQ.
+
+Hy4 Flash, earlier releases:
+
 Gufo's suites at `0a473ebf` (November 2026) against `gufo serve` of this build,
 with DFly2 and the vision sidecar:
 

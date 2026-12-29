@@ -4,15 +4,31 @@
   "model": {
     "id": "hy4.1-flash",
     "docs": "hy4.1-flash",
-    "label": "Hy4.1 Flash Q4_K_M"
+    "label": "Hy4.1 Flash"
   },
   "files": {
-    "gguf": "first shard of the AngelSlim Hy4.1-flash Q4_K_M GGUF, the FP8 Engram shard beside it",
+    "gguf": "HaloTQ: the 4.0bpw directory of Tsuru93/Hy4.1-flash-HaloTQ-v4 with its Engram GGUF; EXL3: Xylolabs/Hy4.1-flash-EXL3-4.0bpw; Q4_K_M: first shard of the AngelSlim GGUF, the FP8 Engram shard beside it",
     "draft": "Tencent's DFly2.1 drafter directory (model-00132-of-00132.safetensors)",
     "mmproj": "mmproj-Hy4.1-flash-BF16.gguf (Xylolabs)"
   },
   "variants": {
-    "default": {
+    "halotq": {
+      "label": "HaloTQ 4.0bpw",
+      "requires": [
+        "gguf",
+        "draft",
+        "mmproj"
+      ]
+    },
+    "exl3": {
+      "label": "EXL3 4.0bpw",
+      "requires": [
+        "gguf",
+        "draft",
+        "mmproj"
+      ]
+    },
+    "q4": {
       "label": "Q4_K_M",
       "requires": [
         "gguf",
@@ -36,7 +52,7 @@
   "tables": {
     "single-ar": {
       "title": "Single user, autoregressive",
-      "per_variant": false,
+      "per_variant": true,
       "prompt_tokens": 2048,
       "output_tokens": 128,
       "depths": [
@@ -58,7 +74,7 @@
     "single-drafter": {
       "title": "Single user, DFly2.1",
       "speculative": true,
-      "per_variant": false,
+      "per_variant": true,
       "prompt_tokens": 2048,
       "output_tokens": 128,
       "depths": [
@@ -94,7 +110,7 @@
       ],
       "corpus_layout": "homogeneous",
       "workload": "prose",
-      "per_variant": false,
+      "per_variant": true,
       "concurrency": [
         1,
         2,
@@ -117,7 +133,7 @@
       "modes": [
         "dfly"
       ],
-      "per_variant": false,
+      "per_variant": true,
       "concurrency": [
         1,
         2,
@@ -159,7 +175,7 @@
     },
     "memory": {
       "title": "Memory occupation",
-      "per_variant": false,
+      "per_variant": true,
       "context": 40960,
       "workloads": [
         {

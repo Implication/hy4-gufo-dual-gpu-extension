@@ -25,6 +25,7 @@ drafter and vision sidecar with the model version it was made for.
 | Model | Build | Resident | Notes |
 | --- | --- | ---: | --- |
 | Hy4.1 Flash | [AngelSlim `Q4_K_M`](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | 90.8 GiB | GGUF, FP8 Engram |
+| Hy4.1 Flash | [HaloTQ `4.0bpw`](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) | 75.4 GiB | made for Strix Halo, FP8 Engram; needs extension 0.7.0 ([download](#download-halotq)) |
 | Hy4 Flash | [turboderp EXL3 `sc_4.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3) | 76.1 GiB | safetensors directory, 8-bit EXL3 Engram |
 
 | Drafter (`--dfly-model`) | For | Resident |
@@ -38,9 +39,26 @@ Xylolabs GGUF repositories (`mmproj-Hy4.1-flash-BF16.gguf`,
 `mmproj-Hy4-flash-BF16.gguf`).
 
 The Engram table (33 to 65 GB, depending on the build) is read from disk while
-serving, so keep it on a fast SSD. It must sit beside the first GGUF shard, or
-be the `ngram_embedding.safetensors` of an EXL3 directory. EXL3 loads with
+serving, so keep it on a fast SSD. It must sit beside the first GGUF shard,
+be the `ngram_embedding.safetensors` of an EXL3 directory, or be the file that
+`engram_gguf` in a HaloTQ directory's `halotq.json` names. EXL3 loads with
 trellis widths of 2 to 8 bits.
+
+### Download HaloTQ
+
+HaloTQ is a weight format made for Strix Halo. The repository also holds the
+Engram table, the DFly2.1 drafter and the vision sidecar, 137 GiB in all:
+
+```sh
+hf download Tsuru93/Hy4.1-flash-HaloTQ-v4 --local-dir Hy4.1-flash-HaloTQ-v4
+```
+
+`hf` comes with `pip install -U huggingface_hub`. Keep the folders as they are:
+the model in `4.0bpw/` looks for the table in `engram/` beside it.
+
+The table (59 GiB) is the second shard of AngelSlim's `Q4_K_M`. If you have
+`Hy4.1-flash-Q4_K_M-00002-of-00002.gguf`, add `--exclude "engram/*"` and set
+`engram_gguf` in `4.0bpw/halotq.json` to that file's path.
 
 ### Earlier tested builds
 
@@ -103,6 +121,11 @@ installed modules survive restarts.
 gufo serve llm -m Hy4.1-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj mmproj-Hy4.1-flash-BF16.gguf \
   --dfly-model /path/to/hy4.1-flash-dfly21
+
+# Hy4.1 Flash from the HaloTQ download, with its drafter
+gufo serve llm -m Hy4.1-flash-HaloTQ-v4/4.0bpw \
+  --mmproj Hy4.1-flash-HaloTQ-v4/vision/mmproj-Hy4.1-flash-BF16.gguf \
+  --dfly-model Hy4.1-flash-HaloTQ-v4/drafter/Hy4.1-flash-DFly2.1.safetensors
 
 # Hy4 Flash, from an EXL3 directory
 gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
