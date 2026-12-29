@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **HaloTQ:** a new weight format made for Strix Halo. `gufo serve llm` loads a HaloTQ directory with its Engram GGUF,
+  tested on Hy4.1 Flash with chat, reasoning, images, the prompt cache and DFly2.1. The 4.0 bpw build takes 75.4 GiB and
+  decodes at 25.5 tok/s without a drafter, against 20.8 for `Q4_K_M` (E105 to E110, E116).
+- **HaloTQ loading:** settings come from `config.json` and a 0.5 MB `engram_index.safetensors`, so no GGUF of the model is
+  needed (E121).
+- **HaloTQ drafting:** verify passes give exactly the logits of one-token decoding, so greedy replies are the same with and
+  without a drafter (E120).
+- **EXL3 with a drafter:** rounds take 5 to 9% less time on Hy4.1 4 bpw. Two dense kernels no longer spill registers and are 3
+  to 4 times faster in passes of 4 to 16 tokens (E111). With 4 users writing different texts on Hy4.1 the drafter
+  does not slow EXL3 down (51.9 tok/s, 50.8 without it); Hy4 with `DFly2-B6` was not measured again.
+- **EXL3 prefill:** 20% faster on prompts of about 50 tokens and 3% on 2,900 (E111 to E113).
+- **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
+  HaloTQ at `top_k` 40 without a drafter (E115).
+- **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
+- **Tools:** `hy4_eval_probe` can write KL per token.
+
 ## 0.6.0 (2026-12-25)
 
 Built on Gufo v0.45.0; needs extension API 0.3.93 or later.

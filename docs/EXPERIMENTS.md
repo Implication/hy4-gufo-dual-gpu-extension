@@ -103,6 +103,30 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
 | E96 | `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs | rejected |
 | E97 | Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) | rejected |
+| E98 | Split-K GEMV `S=1` zero-sync fast path and reduced slice counts | rejected |
+| E99 | Task-major `GemvQ8_0Rows` with scalar activation loads and prefetch | retained |
+| E100 | LDS-staged cooperative KV loads in `MlaDecode` and `DflyAttnDecode` | rejected |
+| E101 | Batched DFly2.1 LM head prefix across block slots | retained |
+| E102 | Quantize DFly2.1 `linear_gate` and `o_proj` to `Q4_K` | retained |
+| E103 | `ScreenKernel` `kWaveRows = 8 -> 4` VGPR reduction | rejected |
+| E104 | Line-number-stripped prompt lookup for numbered tool outputs | retained |
+| E105 | HaloTQ runtime and loader | retained |
+| E106 | HaloTQ reductions and the `down` path in one-token decoding | retained |
+| E107 | Verify passes decode each expert once | retained |
+| E108 | Dense HaloTQ passes with few rows | retained |
+| E109 | 16-byte aligned LDS in the HaloTQ WMMA kernels | retained |
+| E110 | Reading weights ahead in HaloTQ verify passes | rejected |
+| E111 | EXL3 grouped and 16-row dense products | retained |
+| E112 | Occupancy of the EXL3 expert prefill | retained |
+| E113 | Split K for narrow EXL3 dense products | retained |
+| E114 | Other EXL3 prefill variants | rejected |
+| E115 | The screened LM head kept too many `top_k` candidates | retained |
+| E116 | HaloTQ prefill, second pass | retained |
+| E117 | Hyper-connection kernels in prefill | retained |
+| E118 | A router without barriers for prompts | retained |
+| E119 | Shared prefill kernels that did not improve | rejected |
+| E120 | HaloTQ verify passes identical to one-token decoding | retained |
+| E121 | HaloTQ without a GGUF of the model | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2225,3 +2249,186 @@ prompts bit-identical):
 - `tool_three_events` (non-numbered): 55.13 -> 55.13 tok/s (**0.00%**)
 - `prose_code` (non-numbered): 30.53 -> 30.53 tok/s (**0.00%**)
 Retained.
+
+## E105: HaloTQ runtime and loader (2026-12-25 to 12-26)
+
+HaloTQ is a computed-trellis weight format made for `gfx1151`: weights are decoded to int8 with 24-bit multiplies and
+no tables, and stored in the order the kernels read them. This adds its decode, verify and prefill kernels, a loader that
+uploads the `.htq` shards without repacking, and probing and serving of a HaloTQ directory (`2c2d4f2`, `82cce93`).
+
+Warm `pp2048` and one-token decode with full logits while the kernels were tuned (`a3840eb`), first HaloTQ checkpoint of
+Hy4.1 Flash, 4.0 bpw experts and 5.0 bpw attention:
+
+| step | `pp2048` | decode |
+| --- | ---: | ---: |
+| first version, `128×64` WMMA tiles | 606 tok/s | 22.5 tok/s |
+| fused gate, up and SwiGLU; `128×256` dense tiles; pinned `O_DIRECT` upload | about 865 | 19.6 |
+| two blocks per WGP (256 → 151-159 VGPRs) | 899 | 22.6 |
+| weights read one step ahead, eight-way split of the attention output | 926 | 22.8 |
+
+On one PCIe 3 drive the checkpoint loaded in 24.9 s, EXL3 4 bpw in 44.3 s.
+
+Hardening (`b0e35c5`, `27eec06`): the manifest is validated before any device memory is allocated (types, sizes, bounds and
+overlaps; five malformed manifests are rejected in tests), the disk prompt cache is keyed on the manifest, the shards'
+hashes and content samples, invalid expert ids give zeros instead of reading out of bounds, and a router row
+of NaN no longer selects expert -1. Retained.
+
+## E106: HaloTQ reductions and the `down` path in one-token decoding (2026-12-26)
+
+E106 to E110 were measured with alternating builds on working sets of 450 MiB (experts) and 250 MiB (dense), so the
+32 MiB cache is cold. The harness is `halotq_prod_bench.cpp`; it is not in this repository. All kept kernels are free of
+scratch spills. E120 later changed the reductions of these kernels, so their exact times may differ now.
+
+Lane sums use DPP butterflies instead of `ds_bpermute`, scales are loaded and stored together, and the 4-bit `down`
+projection takes the fast unpacking path that gate and up already had (`de19840`).
+
+| one token | before | after |
+| --- | ---: | ---: |
+| experts, per layer | 288.1 µs | 278.5 µs |
+| dense `16384×3072` | 150.4 µs | 147.4 µs |
+| dense `3072×16384` | 152.0 µs | 150.2 µs |
+
+Retained.
+
+## E107: Verify passes decode each expert once (2026-12-26)
+
+Tokens of a verify pass often pick the same experts, and each pick decoded the weights again. Passes of 2 to 16
+tokens now group the picks by expert and multiply each group with WMMA inside one wave (`1980d6e`). Per layer:
+
+| pass | before | after |
+| --- | ---: | ---: |
+| 4 tokens, uniform / skewed experts | 939 / 727 µs | 877 / 643 µs |
+| 8 tokens, uniform / skewed experts | 1,804 / 1,238 µs | 1,417 / 764 µs |
+
+The 8-token skewed case saves 19 ms per pass over 41 layers. Retained.
+
+## E108: Dense HaloTQ passes with few rows (2026-12-26)
+
+The attention output (`3072×16384`) gave the 40 CUs only 12 workgroups. Verify passes split K four ways inside a workgroup
+and short prompts use `64×128` tiles (`b43fd43`): 4 to 16 rows 186 → 152 µs, 128 rows 692 → 526 µs. The other
+large projection is unchanged. Retained.
+
+## E109: 16-byte aligned LDS in the HaloTQ WMMA kernels (2026-12-26)
+
+A 33-word row pitch kept LDS accesses at 4-byte alignment, so 128-bit loads and stores were split. Rows of 32 words with an
+XOR swizzle keep them whole and free of bank conflicts (`d9ecb59`). Beyond E107 and E108: 8-token expert passes 764 → 747 µs
+(skewed) and 1,417 → 1,380 µs (uniform), attention output at 128 rows 526 → 507 µs, 256-token expert prefill -3.3 ms over 41
+layers. Retained.
+
+## E110: Reading weights ahead in HaloTQ verify passes (2026-12-27)
+
+The prefill kernels' one-step prefetch, added to the verify kernels, costs 10 VGPRs and moves the expert kernel past the
+128-VGPR occupancy step: 8-token expert passes 746 → 772 µs, attention output 151 → 157 µs. Rejected.
+
+## E111: EXL3 grouped and 16-row dense products (2026-12-26)
+
+E111 to E114 are on `Xylolabs/Hy4.1-flash-EXL3-4.0bpw`, measured as in E106 with `exl3_prod_bench.cpp`.
+
+The grouped kernel took its jobs by value and chose the trellis width at run time, which spilled 736 bytes per thread.
+Dense pairs of one width now have their own kernel. Passes of 9 to 16 rows skipped the 16-row kernel and ran the 64-row
+one, which spilled 528 bytes (`9502da5`).
+
+| product | before | after |
+| --- | ---: | ---: |
+| shared experts, 4 to 8 rows | 115-119 µs | 37-43 µs |
+| query and key-value down-projections, 4 to 8 rows | 102-108 µs | 32-38 µs |
+| attention output, 16 rows | 1,144 µs | 323 µs |
+| attention query, 16 rows | 1,214 µs | 312 µs |
+
+Four greedy prompts through `gufo serve` with DFly2.1, before and after E111 to E113, one run each: rounds took 5.0 to
+8.6% less time (77.4 → 73.5, 83.9 → 76.9, 84.8 → 77.5 and 100.5 → 94.4 ms). Retained.
+
+## E112: Occupancy of the EXL3 expert prefill (2026-12-26)
+
+One accumulator block instead of two takes the routed products from 235-238 to 135-154 VGPRs (`0d916dd`). Up to 256 tokens,
+64-row tiles with `nounroll` and a launch bound take them to 101-124, three blocks per CU (`ed84dcf`). Per layer: 64
+tokens 3,004 → 2,749 µs, 256 tokens 3,559 → 3,392 µs.
+
+Used at every length, the 64-row tiles made a 2,900-token prompt 5.3% slower (794 → 752 tok/s): in 512-token passes about
+half the experts span two tiles and are decoded twice. Limited to 256 tokens (`bc2e0c7`), the same prompt runs at 815. Retained.
+
+## E113: Split K for narrow EXL3 dense products (2026-12-26)
+
+The attention output has 24 blocks for 20 WGPs, so a second wave of four blocks left the rest idle. Products with few
+blocks now split K, with a fixed reduction order, and unfused kernels use a workgroup-local barrier (`a9fbe52`, `bc2e0c7`):
+
+| attention output | 48 rows | 64 | 128 | 256 |
+| --- | ---: | ---: | ---: | ---: |
+| before | 444 µs | 459 µs | 613 µs | 890 µs |
+| after | 206 µs | 233 µs | 385 µs | 767 µs |
+
+With E111 and E112, uncached prompts of about 50, 70 and 2,900 tokens prefill 20%, 18% and 2.6% faster (157 → 188, 197 → 233,
+794 → 815 tok/s; one run each). Retained.
+
+## E114: Other EXL3 prefill variants (2026-12-26)
+
+- One or two wide loads per lane, spread with `ds_bpermute`: experts at 64 tokens 2,935 → 3,439 µs, attention output at 128
+  rows 613 → 843 µs. The spreading competes with the LDS reads.
+- 64-row tiles with the inner loop unrolled: 207 to 256 VGPRs, spills, 1.5 to 2 times slower.
+- The workgroup-local barrier in the fused 16-wave kernel: 1,001 → 1,024 µs.
+- An assembly barrier with `s_waitcnt`: attention query at 128 rows 376 → 410 µs, as it blocks instruction scheduling.
+
+Rejected.
+
+## E115: The screened LM head kept too many `top_k` candidates (2026-12-27)
+
+With `top_k` or `min_p`, the screened head (E88) kept every row whose upper bound passed the threshold, even when its
+exact score did not. That overflowed the 4,096 candidates on 94% of the sampled tokens in `gufo bench` and 70% of DFly2.1
+rounds at `top_k` 40, and each overflow read the whole 742 MB head. Rows under the threshold are now dropped after scoring
+(`970eed4`), which leaves the result exact.
+
+HaloTQ, temperature 0.7, `top_k` 40, `top_p` 0.9: 24.39 → 25.75 tok/s without a drafter (+5.6%). With DFly2.1 one prompt
+went from 28.6 to 31.1 tok/s, and its rounds from 71.5 to 70.2 ms. It applies to every model with a BF16 head. Retained.
+
+## E116: HaloTQ prefill, second pass (2026-12-27)
+
+`gufo bench`, each step on top of the one before:
+
+| step | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| base | 345.8 | 711.6 | 832.8 | 973.4 |
+| `64×128` tiles below 64 blocks: no second wave of 8 blocks on 40 CUs (`939e564`) | – | – | 862.6 | – |
+| expert intermediates in bucket order (`7a4bd76`) | 346.8 | 714.6 | 863.8 | 978.5 |
+| workgroup-local barrier (`dcd1af7`) | 347.1 | 715.6 | 864.5 | 979.9 |
+| exponent bias instead of an integer conversion (`983cbcc`) | 347.5 | 717.0 | 866.4 | 982.2 |
+
+The first step was recorded at `pp512` only, with no regression noted elsewhere. It is the clear gain; each of the last three is under 0.3%. The bias is exact here: sums stay below 2^21. Retained.
+
+## E117: Hyper-connection kernels in prefill (2026-12-27)
+
+`HcMixTokens` takes four tokens per block instead of eight and batches its loads (98 → 74 VGPRs, `5cba0ad`);
+`HcApplyNormFast` loops over streams outside columns (150 → 184 GB/s, `7e75e63`). Results are bit-identical, for every weight format. HaloTQ
+`pp2048`: 982.2 → 988.7 → 997.2 tok/s. Retained.
+
+## E118: A router without barriers for prompts (2026-12-27)
+
+`Route` ran 81 barriers per token to pick 16 of 512 experts. From 128 tokens on, one wave per token now keeps the
+candidates in registers (`3603f96`): 50.6 → 19.6 µs at 512 tokens, 173.3 → 58.5 µs at 2,048. Smaller passes keep the old kernel.
+The picks are identical, ties and NaN included; `--chunkcheck 399` shows no difference. `pp2048` stays within noise
+(997.2 → 997.9 tok/s). Retained.
+
+## E119: Shared prefill kernels that did not improve (2026-12-27)
+
+- Gated `Q8_0` attention values on the register-weight kernel (E95): `pp512` 866 → 861, `pp2048` 982 → 983 tok/s. It is limited
+  by memory, and the old kernel's wider stores win.
+- `MlaPrefill64<32>` for the 32-head layers, with masked keys at the boundary: identical results, 0.53 ms slower per layer.
+- Streaming the queries in `MlaPrefill64<64>`: 6.6% faster alone, but `pp512` 871 → 848 and `pp2048` 989 → 982 tok/s, as
+  the queries don't fit in the 32 MiB cache and are read again for every key tile.
+- One fused pass for post-mix, mix and norm: 454 µs → 521 to 1,199 µs.
+- Two rewrites of `Rope`: 1,211 µs → 1,297 to 2,903 µs.
+
+Rejected.
+
+## E120: HaloTQ verify passes identical to one-token decoding (2026-12-28)
+
+One-token kernels summed float parts per lane, verify kernels an exact integer per 128 columns. The 7e-8 difference
+at layer 0 grew through expert selection to 10.4 on one logit, so a greedy reply could change with the drafter on. Both
+now reduce each group in integers and add the groups in the same order (`2ea5161`). `--passcheck` reports no difference at 2, 4,
+5 and 8 tokens, and greedy replies match with and without DFly2.1; the checks are in [QUALITY.md](QUALITY.md). Retained.
+
+## E121: HaloTQ without a GGUF of the model (2026-12-28)
+
+A HaloTQ directory needed the `Q4_K_M` GGUF's 98 GiB first part, only for its settings. They now come from `config.json`,
+`tokenizer.json` and a 0.5 MB `engram_index.safetensors`; only the GGUF part with the Engram table is still needed
+(`9c69fc7`). Per-token KL is identical to the old loader's on 36,768 tokens, and so are four greedy replies, two of them with
+images. Retained.

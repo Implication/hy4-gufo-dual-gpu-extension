@@ -116,9 +116,10 @@ gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
 - **Drafter:** `--dfly-model` takes the safetensors file or its directory.
   DFly2 and DFly2.1 draft up to 7 tokens and stop when their confidence head
   expects a rejection; `DFly2-B6` adapts its length, up to 5, to recent
-  acceptance. `--dfly-draft-tokens` lowers the limit. On EXL3 with 3 or more
-  simultaneous users, leave the drafter out: it can be
-  [slower than decoding without it](docs/hy4-flash/BENCHMARKS.md#multiple-users-dfly2-b6).
+  acceptance. `--dfly-draft-tokens` lowers the limit. For Hy4 Flash on EXL3
+  with `DFly2-B6` and 3 or more simultaneous users, leave the drafter out: it was
+  [slower than decoding without it](docs/hy4-flash/BENCHMARKS.md#multiple-users-dfly2-b6)
+  in 0.6.0 and has not been measured since.
 - **Images:** without `--mmproj`, a single `mmproj*.gguf` beside the model is
   used. An image takes (h/32)·(w/32 + 1) tokens after resizing to 4K to 4M
   pixels (`detail: low`: at most 512²), so a 2048² image takes 4,160.
