@@ -25,6 +25,8 @@
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
 - **Reading weights ahead:** a lighter kernel takes 1.3% less time per token on HaloTQ without a drafter, 1.5% on EXL3 and 0.6% on
   `Q4_K_M` (E124). Passes of up to eight tokens now read ahead too: with DFly2.1, HaloTQ decodes about 2% faster (E125).
+- **Images:** encode 1.6 to 1.9 times faster from 352×320 up (2048² in 1.2 s instead of 2.0 s), and slightly closer to the
+  FP64 reference. The vision sidecar also loads faster (E126).
 - **Tools:** `hy4_eval_probe` can write KL per token.
 - **Gufo:** pinned to `0b11fe10`, 122 commits after v0.45.0.
 

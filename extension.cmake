@@ -71,7 +71,6 @@ gufo_extension_target(
     runtime/hy4_dfly.cpp
     runtime/hy4_forward.cpp
     runtime/hy4_vision.cpp
-    runtime/hy4_vision_gemm.cpp
   LINK_LIBRARIES
     gufo_hy4flash
     gufo_hy4flash_mmq
@@ -79,7 +78,6 @@ gufo_extension_target(
     gufo_ext_core
     gufo_ext_hip
     roc::hipblas
-    roc::hipblaslt
     Threads::Threads
 )
 

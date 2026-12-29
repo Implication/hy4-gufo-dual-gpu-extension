@@ -2529,3 +2529,47 @@ this change:
 | Italian story | 26.39 | 26.85 | +1.8% |
 
 Replies are identical, and `--passcheck` 2, 4 and 8 are exact. Retained.
+
+## E126: Vision tower on Gufo's packed matrix-core kernels (2026-12-29)
+
+From Gufo #2588, whose Qwen encoder has this tower's exact shape (27 layers, 1,152 wide, 16 heads of 72, 4,304 feed-forward).
+It replaces hipBLASLt's GEMMs, their timing at load (E61) and the attention of E4 and E74:
+
+- Weights are packed once, at load on the GPU, as FP16 fragments in the order the matrix instructions read them.
+- Queries, keys and values are projected straight into the attention's layout, and attention writes the output projection's.
+- The feed-forward layers take about 2,048 rows at a time, so their activations stay in the last-level cache.
+- Pixels enter as exact integers. Positions are interpolated on the GPU.
+
+Hy4's own parts: no rotary embedding, torch's position interpolation, `erf` GELU, epsilon 1e-5, the RMSNorm merger with its 2x2
+convolution, and newline rows. Patches run in merged order, so the convolution's gather became a reordering of its weights.
+
+`hy4_vision_probe` on synthetic images, second encode of each process, order old, new, new, old, three times; medians:
+
+| image | patches | old | new | |
+| --- | ---: | ---: | ---: | ---: |
+| 128×96 | 48 | 7.4 ms | 5.8 ms | 1.3x |
+| 352×320 | 440 | 19.9 ms | 12.4 ms | 1.6x |
+| 640×480 | 1,200 | 58.9 ms | 30.4 ms | 1.9x |
+| 1024² | 4,096 | 258.7 ms | 138.7 ms | 1.9x |
+| 1920×1088 | 8,160 | 673.7 ms | 383.5 ms | 1.8x |
+| 2048² | 16,384 | 2,021 ms | 1,185 ms | 1.7x |
+
+Relative RMS against an FP64 transcription of the tower on the host, same pixels and weights:
+
+| image | old | new |
+| --- | ---: | ---: |
+| 128×96 | 7.3e-4 | 6.9e-4 |
+| 352×320 | 1.11e-3 | 7.0e-4 |
+| 640×480 | 7.6e-4 | 6.6e-4 |
+| 1024² | 7.6e-4 | 6.8e-4 |
+
+At 1920×1088 and 2048² only old and new were compared: 1.1e-3 apart, minimum cosine 0.99998. The largest activation on the four
+images was 180, far below FP16's 65,504; stored values saturate there all the same.
+
+Through `gufo serve` with HaloTQ and DFly2.1, one request per build: a screenshot of 4,174 prompt tokens starts its reply after
+6.30 s instead of 7.05 s, one of 1,932 after 2.49 s instead of 2.74 s. Both builds transcribe the small one correctly; the
+greedy replies differ in a few words, as the image rows differ. The tower's weights take 975 MB instead of 896 MB, 75 MB of it
+the learned positions, which were in host memory before.
+
+Not taken from Gufo: encoding several small images together and splitting the work into submissions of 0.1 s, which there also
+lets a request be cancelled. The largest image fits one pass of each kernel. Retained.

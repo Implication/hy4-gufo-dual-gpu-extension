@@ -1598,9 +1598,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     server::Logger::Info(
         "loader",
         "event=hy4_vision_loaded resident_bytes=" +
-            std::to_string(vision->ResidentBytes()) +
-            " hipblaslt_gemm_shapes=" + std::to_string(vision->LtGemmShapes()) +
-            "/" + std::to_string(VisionEncoder::kGemmShapes));
+            std::to_string(vision->ResidentBytes()));
   }
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {

@@ -143,6 +143,7 @@ prompts are.
 | --- | --- |
 | tower, same pixels: 128×96 (48 patches), 352×320 (440) | relative RMS 1.2e-3, 1.5e-3 |
 | tower, same pixels: 12 images of 48 to 160 patches | geometric mean 6.5e-4 |
+| tower since E126, same pixels, FP64 transcription on the host: 128×96, 352×320, 640×480, 1024² | 6.9e-4, 7.0e-4, 6.6e-4, 6.8e-4 |
 | resize: 1080p and 12 MP JPEG, 1024² PNG, 1000×700, 50×40 (upscaled) | same sizes; 99.7 to 100% of pixels equal, the rest off by 1 |
 | image file to rows: 1000×700 (2,816 patches), 50×40 | 2.4e-3, 6.2e-4 (min cosine 0.99994) |
 
