@@ -10,8 +10,10 @@
 - **HaloTQ drafting:** verify passes give exactly the logits of one-token decoding, so greedy replies are the same with and
   without a drafter (E120).
 - **Drafting on every format:** 5 to 11% faster on HaloTQ and `Q4_K_M` at temperature 0.9 and 2 to 10% on EXL3, with the same replies.
-  The drafter now guesses with the target's own sampling noise (not on EXL3) and stops sooner when unsure, more so from three
+  The drafter now guesses with the target's own sampling noise and stops sooner when unsure, more so from three
   users on. The pause after rejected drafts is off for drafters with a confidence head (E122).
+- **Sampling without a screened head (EXL3):** draws with the same noise as BF16 heads, so the drafter can share it: 5% faster for one
+  user on prose, on top of the above. The odds don't change, but a seed gives another reply than in 0.6.0 (E123).
 - **Seeded replies with several users:** a request without `top_k`, `top_p` or `min_p` on a BF16 head could change its reply when
   another prompt arrived, as its next token was then drawn by another method. Both draw alike now (E122).
 - **EXL3 with a drafter:** rounds take 5 to 9% less time on Hy4.1 4 bpw. Two dense kernels no longer spill registers and are 3

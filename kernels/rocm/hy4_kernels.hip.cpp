@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <climits>
 
+#include "hy4_gumbel.h"
+
 namespace {
 
 constexpr int kBlock = 256;
@@ -2618,17 +2620,13 @@ __global__ void ArgmaxBatchPass2(const float* part_v, const int32_t* part_i,
   out[row] = id;
 }
 
-// Exact device sampling on one logit row, adapted from ds41-gufo-extension
-// (ds41_v41_sample_row, E131).
-constexpr uint32_t kSampleBlocks = 128, kSampleThreads = 256, kSamplePer = 8;
-constexpr double kSampleTiny = 1e-300;
+// Exact device sampling on one logit row, with hy4_head_select's noise.
+constexpr uint32_t kSampleBlocks = 128, kSampleThreads = 256;
 
 struct SampleScratch {
   hy4_sample_result result;
   float max[kSampleBlocks];
   int32_t arg[kSampleBlocks];
-  int32_t big[kSampleBlocks];
-  double sum[kSampleBlocks];
   float raw_max[kSampleBlocks];
   int32_t raw_arg[kSampleBlocks];
 };
@@ -2647,7 +2645,7 @@ __device__ void SampleSpan(uint32_t n, uint32_t b, uint32_t* lo, uint32_t* hi) {
 
 __global__ void __launch_bounds__(kSampleThreads)
     SampleMaxKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                    SampleScratch* s) {
+                    float temperature, uint64_t seed, SampleScratch* s) {
   __shared__ float sv[kSampleThreads], rv[kSampleThreads];
   __shared__ int32_t sa[kSampleThreads], ra[kSampleThreads];
   uint32_t lo, hi;
@@ -2660,9 +2658,12 @@ __global__ void __launch_bounds__(kSampleThreads)
       continue;
     if (SampleBetter(x, (int32_t)i, w, b))
       w = x, b = (int32_t)i;
-    if (isfinite(SampleLogit(logits, mask, i)) &&
-        SampleBetter(x, (int32_t)i, v, a))
-      v = x, a = (int32_t)i;
+    if (!isfinite(SampleLogit(logits, mask, i)))
+      continue;
+    const float y =
+        temperature > 0.0f ? x + temperature * Hy4Gumbel(seed, i) : x;
+    if (SampleBetter(y, (int32_t)i, v, a))
+      v = y, a = (int32_t)i;
   }
   sv[threadIdx.x] = v;
   sa[threadIdx.x] = a;
@@ -2699,162 +2700,15 @@ __device__ void SampleGlobalMax(const float* max, const int32_t* arg, float* v,
       *v = max[b], *a = arg[b];
 }
 
-__global__ void SampleArgmaxFinishKernel(const uint32_t* mask,
-                                         SampleScratch* s) {
+__global__ void SampleFinishKernel(SampleScratch* s) {
   if (threadIdx.x != 0)
     return;
   hy4_sample_result r{-1, 0, -1};
-  float mx;
-  int32_t arg;
-  SampleGlobalMax(s->max, s->arg, &mx, &arg);
-  r.token = arg;
-  r.degenerate = arg < 0 ? 1 : 0;
-  r.argmax = arg;
-  if (mask) {
-    float raw;
-    SampleGlobalMax(s->raw_max, s->raw_arg, &raw, &r.argmax);
-  }
+  float v;
+  SampleGlobalMax(s->max, s->arg, &v, &r.token);
+  r.degenerate = r.token < 0 ? 1 : 0;
+  SampleGlobalMax(s->raw_max, s->raw_arg, &v, &r.argmax);
   s->result = r;
-}
-
-__device__ __forceinline__ double SampleTerm(float x, double mx, double t) {
-  return isfinite(x) ? exp(((double)x - mx) / t) : 0.0;
-}
-
-__global__ void __launch_bounds__(kSampleThreads)
-    SampleSumKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                    float temperature, SampleScratch* s) {
-  __shared__ double ss[kSampleThreads];
-  __shared__ int32_t sb[kSampleThreads];
-  __shared__ float smax;
-  if (threadIdx.x == 0) {
-    int32_t a;
-    SampleGlobalMax(s->max, s->arg, &smax, &a);
-  }
-  __syncthreads();
-  uint32_t lo, hi;
-  SampleSpan(n, blockIdx.x, &lo, &hi);
-  const double mx = smax, t = temperature;
-  double sum = 0.0;
-  int32_t big = 0;
-  if (isfinite(smax)) {
-    for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
-      const double e = SampleTerm(SampleLogit(logits, mask, i), mx, t);
-      sum += e;
-      big += e > kSampleTiny;
-    }
-  }
-  ss[threadIdx.x] = sum;
-  sb[threadIdx.x] = big;
-  __syncthreads();
-  for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
-    if (threadIdx.x < o) {
-      ss[threadIdx.x] += ss[threadIdx.x + o];
-      sb[threadIdx.x] += sb[threadIdx.x + o];
-    }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    s->sum[blockIdx.x] = ss[0];
-    s->big[blockIdx.x] = sb[0];
-  }
-}
-
-__global__ void __launch_bounds__(kSampleThreads)
-    SamplePickKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                     float temperature, double u, SampleScratch* s) {
-  __shared__ double scan[kSampleThreads];
-  __shared__ double sh_total, sh_start;
-  __shared__ float sh_max;
-  __shared__ int32_t sh_owner, sh_found, sh_last, sh_done;
-  if (threadIdx.x == 0) {
-    hy4_sample_result r{-1, 0, -1};
-    int32_t arg;
-    SampleGlobalMax(s->max, s->arg, &sh_max, &arg);
-    r.argmax = arg;
-    if (mask) {
-      float raw;
-      SampleGlobalMax(s->raw_max, s->raw_arg, &raw, &r.argmax);
-    }
-    double total = 0.0;
-    int32_t big = 0;
-    for (uint32_t b = 0; b < kSampleBlocks; ++b) {
-      total += s->sum[b];
-      big += s->big[b];
-    }
-    sh_done = 1;
-    sh_total = total;
-    if (arg < 0 || !(total > 0.0) || big < 2) {
-      r.degenerate = 1;
-    } else {
-      sh_done = 0;
-      double left = u;
-      int32_t owner = -1, last = -1;
-      for (uint32_t b = 0; b < kSampleBlocks; ++b) {
-        const double w = s->sum[b] / total;
-        if (!(w > 0.0))
-          continue;
-        last = (int32_t)b;
-        if (left - w < 0.0) {
-          owner = (int32_t)b;
-          break;
-        }
-        left -= w;
-      }
-      sh_owner = owner >= 0 ? owner : last;
-      sh_start = owner >= 0 ? left : INFINITY;
-      if (sh_owner < 0)
-        r.degenerate = sh_done = 1;
-    }
-    s->result = r;
-  }
-  __syncthreads();
-  if (sh_done)
-    return;
-  uint32_t lo, hi;
-  SampleSpan(n, (uint32_t)sh_owner, &lo, &hi);
-  const double mx = sh_max, t = temperature, total = sh_total;
-  const uint32_t first = lo + threadIdx.x * kSamplePer;
-  double run[kSamplePer];
-  double local = 0.0;
-#pragma unroll
-  for (uint32_t j = 0; j < kSamplePer; ++j) {
-    const uint32_t idx = first + j;
-    run[j] = idx < hi
-                 ? SampleTerm(SampleLogit(logits, mask, idx), mx, t) / total
-                 : 0.0;
-    local += run[j];
-  }
-  scan[threadIdx.x] = local;
-  if (threadIdx.x == 0) {
-    sh_found = INT32_MAX;
-    sh_last = -1;
-  }
-  __syncthreads();
-  for (uint32_t o = 1; o < kSampleThreads; o <<= 1) {
-    const double add = threadIdx.x >= o ? scan[threadIdx.x - o] : 0.0;
-    __syncthreads();
-    scan[threadIdx.x] += add;
-    __syncthreads();
-  }
-  double left = sh_start - (scan[threadIdx.x] - local);
-  int32_t found = -1, last = -1;
-#pragma unroll
-  for (uint32_t j = 0; j < kSamplePer; ++j) {
-    if (!(run[j] > 0.0))
-      continue;
-    last = (int32_t)(first + j);
-    left -= run[j];
-    if (found < 0 && left < 0.0)
-      found = (int32_t)(first + j);
-  }
-  if (found >= 0)
-    atomicMin(&sh_found, found);
-  if (last >= 0)
-    atomicMax(&sh_last, last);
-  __syncthreads();
-  if (threadIdx.x == 0)
-    s->result.token = sh_found != INT32_MAX ? sh_found : sh_last;
 }
 
 // Q8_0 blocks of 32 binary16 values: d = max |v| / 127, q = round(v / d).
@@ -4615,22 +4469,14 @@ int hy4_argmax_rows(const float* x, uint32_t rows, uint32_t dim, float* work,
 }
 
 int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
-                   float temperature, double u, void* scratch,
+                   float temperature, uint64_t seed, void* scratch,
                    struct hy4_sample_result* out, hipStream_t stream) {
-  if (!logits || !scratch || !out || dim == 0 ||
-      dim > kSampleBlocks * kSampleThreads * kSamplePer)
+  if (!logits || !scratch || !out || dim == 0)
     return 1;
   auto* s = static_cast<SampleScratch*>(scratch);
-  SampleMaxKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(logits, mask,
-                                                                dim, s);
-  if (temperature <= 0.0f) {
-    SampleArgmaxFinishKernel<<<1, 1, 0, stream>>>(mask, s);
-  } else {
-    SampleSumKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
-        logits, mask, dim, temperature, s);
-    SamplePickKernel<<<1, kSampleThreads, 0, stream>>>(logits, mask, dim,
-                                                       temperature, u, s);
-  }
+  SampleMaxKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, temperature, seed, s);
+  SampleFinishKernel<<<1, 1, 0, stream>>>(s);
   if (hipMemcpyAsync(out, &s->result, sizeof(*out), hipMemcpyDeviceToHost,
                      stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess)

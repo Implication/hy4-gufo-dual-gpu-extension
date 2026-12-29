@@ -2714,6 +2714,16 @@ void TestQuantizeQ4K() {
   Expect(rms_err(deq_grid, grid_ref) < 1e-3, "quantize_q4_k grid round-trip");
 }
 
+// Row i's noise of a draw, as the head screen's kernels compute it.
+double HeadGumbel(uint64_t seed, uint32_t i) {
+  uint64_t h = seed + (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+  h ^= h >> 31;
+  const double v = (static_cast<double>(h >> 32) + 0.5) * 0x1p-32;
+  return -std::log(-std::log1p(-v));
+}
+
 void TestSampleAndArgmaxBatch() {
   const uint32_t rows = 5, dim = 4099;
   std::vector<float> x(rows * dim);
@@ -2770,69 +2780,69 @@ void TestSampleAndArgmaxBatch() {
 
   hy4_sample_result res{};
   // Masked greedy (temperature == 0).
-  Expect(hy4_sample_row(dx, dim, dmask, 0.0f, 0.0, scratch, &res, nullptr) == 0,
+  Expect(hy4_sample_row(dx, dim, dmask, 0.0f, 0, scratch, &res, nullptr) == 0,
          "sample_row masked greedy status");
   Expect(res.degenerate == 0 && res.token == 1001 && res.argmax == 100,
          "sample_row masked greedy winner and raw argmax");
 
-  // Masked softmax: verify cumulative distribution against FP64 host reference.
+  // Draws: the largest logit + temperature * noise, masked and not.
   const float temp = 0.8f;
-  const double mx = 4.0;
-  double wts[4], total = 0.0;
-  for (int k = 0; k < 4; ++k) {
-    wts[k] = std::exp((static_cast<double>(x[allowed[k]]) - mx) / temp);
-    total += wts[k];
-  }
-  double cdf = 0.0;
-  for (int k = 0; k < 4; ++k) {
-    const double mid = (cdf + 0.5 * wts[k]) / total;
-    Expect(
-        hy4_sample_row(dx, dim, dmask, temp, mid, scratch, &res, nullptr) == 0,
-        "sample_row masked softmax status");
-    Expect(res.degenerate == 0 && res.token == static_cast<int32_t>(allowed[k]),
-           "sample_row masked softmax bin");
-    cdf += wts[k];
+  for (const bool masked : {true, false}) {
+    for (uint64_t d = 0; d < 50; ++d) {
+      const uint64_t seed = 0x3fe5a5a5deadbeefull + d * 0x10001ull;
+      const float* row = x.data() + 3 * dim;
+      int32_t ref = -1, raw = -1;
+      double best = 0.0;
+      for (uint32_t i = 0; i < dim; ++i) {
+        if (!std::isfinite(row[i]))
+          continue;
+        if (raw < 0 || row[i] > row[raw])
+          raw = static_cast<int32_t>(i);
+        if (masked && !((mask[i >> 5] >> (i & 31)) & 1u))
+          continue;
+        const double v = row[i] + temp * HeadGumbel(seed, i);
+        if (ref < 0 || v > best) {
+          best = v;
+          ref = static_cast<int32_t>(i);
+        }
+      }
+      Expect(hy4_sample_row(dx + 3 * dim, dim, masked ? dmask : nullptr, temp,
+                            seed, scratch, &res, nullptr) == 0,
+             "sample_row draw status");
+      Expect(res.degenerate == 0 && res.token == ref && res.argmax == raw,
+             "sample_row draw");
+    }
   }
 
-  // Unmasked softmax on row 3.
-  double mx3 = -INFINITY;
-  for (uint32_t i = 0; i < dim; ++i)
-    mx3 = std::max<double>(mx3, x[3 * dim + i]);
-  double sum3 = 0.0;
-  for (uint32_t i = 0; i < dim; ++i)
-    sum3 += std::exp((static_cast<double>(x[3 * dim + i]) - mx3) / temp);
-  for (double u : {0.01, 0.25, 0.5, 0.75, 0.99}) {
-    double left = u * sum3;
-    int32_t ref_tok = static_cast<int32_t>(dim - 1);
-    for (uint32_t i = 0; i < dim; ++i) {
-      left -= std::exp((static_cast<double>(x[3 * dim + i]) - mx3) / temp);
-      if (left < 0.0) {
-        ref_tok = static_cast<int32_t>(i);
-        break;
-      }
-    }
-    Expect(hy4_sample_row(dx + 3 * dim, dim, nullptr, temp, u, scratch, &res,
-                          nullptr) == 0,
-           "sample_row unmasked softmax status");
-    Expect(res.degenerate == 0 && res.token == ref_tok,
-           "sample_row unmasked softmax exact");
+  // Their frequencies against softmax over the four admitted tokens.
+  double wts[4], total = 0.0;
+  for (int k = 0; k < 4; ++k)
+    total += wts[k] = std::exp((x[allowed[k]] - 4.0) / temp);
+  constexpr int kDraws = 4000;
+  int count[4] = {};
+  std::uniform_real_distribution<double> uniform;
+  for (int d = 0; d < kDraws; ++d) {
+    const double u = uniform(rng);
+    uint64_t seed;
+    std::memcpy(&seed, &u, 8);
+    (void)hy4_sample_row(dx, dim, dmask, temp, seed, scratch, &res, nullptr);
+    for (int k = 0; k < 4; ++k)
+      count[k] += res.token == static_cast<int32_t>(allowed[k]);
+  }
+  Expect(count[0] + count[1] + count[2] + count[3] == kDraws,
+         "sample_row stays in the mask");
+  for (int k = 0; k < 4; ++k) {
+    const double p = wts[k] / total;
+    Expect(std::fabs(count[k] - p * kDraws) <
+               5.0 * std::sqrt(p * (1 - p) * kDraws) + 1.0,
+           "sample_row frequencies");
   }
 
   // Empty mask -> degenerate.
   uint32_t* dzero = Device(std::vector<uint32_t>(nwords, 0));
-  Expect(hy4_sample_row(dx, dim, dzero, temp, 0.5, scratch, &res, nullptr) == 0,
+  Expect(hy4_sample_row(dx, dim, dzero, temp, 1, scratch, &res, nullptr) == 0,
          "sample_row empty mask status");
   Expect(res.degenerate == 1, "sample_row empty mask degenerate");
-}
-
-// Row i's noise of a draw, as the head screen's kernels compute it.
-double HeadGumbel(uint64_t seed, uint32_t i) {
-  uint64_t h = seed + (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
-  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
-  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
-  h ^= h >> 31;
-  const double v = (static_cast<double>(h >> 32) + 0.5) * 0x1p-32;
-  return -std::log(-std::log1p(-v));
 }
 
 void TestHeadScreen() {

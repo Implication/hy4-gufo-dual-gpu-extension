@@ -1038,17 +1038,15 @@ private:
   }
 
   // Whether TryDeviceSample draws with hy4_head_select's noise.
-  static bool DrawsWithGumbel(const Session& session,
-                              const sampling::SamplerState& sampler) {
+  static bool DrawsWithGumbel(const sampling::SamplerState& sampler) {
     const auto& cfg = sampler.config();
-    return session.ScreenedHead() && cfg.temperature > 0.0f && !cfg.logprobs &&
-           cfg.top_k == 0 && cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
-           !cfg.penalties_enabled();
+    return cfg.temperature > 0.0f && !cfg.logprobs && cfg.top_k == 0 &&
+           cfg.top_p == 1.0f && cfg.min_p <= 0.0f && !cfg.penalties_enabled();
   }
 
   // The uniforms the plan's sampler will draw after its anchor, one per draft.
   static Drafter::Noise TargetNoise(const DecodePlan& plan) {
-    if (!DrawsWithGumbel(plan.hy4->session(), plan.work))
+    if (!DrawsWithGumbel(plan.work))
       return {};
     Drafter::Noise noise{.temperature = plan.work.config().temperature,
                          .draws = {}};
@@ -1385,7 +1383,7 @@ private:
                                        cfg.min_p, cfg.min_keep);
     if (ok)
       return true;
-    if (DrawsWithGumbel(session, sampler)) {
+    if (DrawsWithGumbel(sampler)) {
       // Another session's pass took the device rows: make hy4_head_select's
       // draw from the host copy, so that a seed's reply does not depend on what
       // else the server runs.

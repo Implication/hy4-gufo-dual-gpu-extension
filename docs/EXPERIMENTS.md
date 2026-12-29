@@ -128,6 +128,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E120 | HaloTQ verify passes identical to one-token decoding | retained |
 | E121 | HaloTQ without a GGUF of the model | retained |
 | E122 | Drafting with the target's noise, stricter stopping | retained |
+| E123 | The same noise for EXL3 draws | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2462,3 +2463,21 @@ is level (38.1 → 38.4). `DFly2-B6` was not run.
 With the drawing fix on both sides, replies are the same, except three of 40 with four users on HaloTQ: that prompt was restored from a
 40-token checkpoint and its last 4 tokens read in a pass of their own, which rounds differently. Shared decode passes themselves
 are exact: no logit differs in eight mixes of up to 16 rows, nor over 60 rounds. Retained.
+
+## E123: The same noise for EXL3 draws (2026-12-29)
+
+`hy4_sample_row`, used when the LM head is not screened, summed an FP64 softmax and picked a point in it, so the drafter could not
+share the draw (E122). It now takes the largest logit + temperature x noise, as `hy4_head_select` does, in one pass over the row instead of
+three. The kernel test checks each draw against the host reference and the frequencies against softmax. Seeds give other replies than before.
+
+EXL3 4 bpw with DFly2.1 at temperature 0.9, the same build with the drafter's noise off and on, one run each:
+
+| tok/s | noise off | noise on | |
+| --- | --- | --- | --- |
+| prose, 1 user, decode | 34.1 | 35.9 | +5% |
+| prose, 4 users, prompts included | 58.9 | 60.0 | +2% |
+| agent session, decode | 52.2 | 53.4 | no measurable difference: +1.9% [-0.3, +3.7] |
+
+The prose replies are identical. In one of two agent runs 5 of 53 were not: the cache had dropped a checkpoint, so request 3 resumed from token 1,510
+instead of 1,627 and read its prompt in other pieces. The other run matched on all 53 and gives the interval. Verify passes are exact at
+4,139 tokens (`--passcheck 2`, `4`, `8`). Retained.

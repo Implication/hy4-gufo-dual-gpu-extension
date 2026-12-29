@@ -925,10 +925,6 @@ std::vector<float>& Session::LastLogits() {
   return last_logits_;
 }
 
-bool Session::ScreenedHead() const {
-  return model_ && model_->head_.sketch != nullptr;
-}
-
 bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                            std::uint32_t mask_words, float temperature,
                            double u, std::int32_t* token, std::int32_t top_k,
@@ -993,7 +989,8 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
       model_->decode_scratch_->logits + std::size_t{logits_row0_ + row} * vocab;
   auto* out = static_cast<hy4_sample_result*>(model_->sample_out_host_);
   if (hy4_sample_row(row_ptr, vocab, mask ? model_->sample_mask_ : nullptr,
-                     temperature, u, model_->sample_scratch_, out, st) != 0)
+                     temperature, std::bit_cast<std::uint64_t>(u),
+                     model_->sample_scratch_, out, st) != 0)
     return false;
   if (out->degenerate || out->token < 0 ||
       static_cast<std::uint32_t>(out->token) >= vocab)

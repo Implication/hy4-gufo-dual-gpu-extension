@@ -469,12 +469,13 @@ int hy4_argmax_rows(const float* x, uint32_t rows, uint32_t dim, float* work,
                     int32_t* out, hipStream_t stream);
 
 /* Exact device sampling on one resident logit row [dim], adapted from
- * ds41-gufo-extension (ds41_v41_sample_row). `mask` (nullable) is a device
- * packed bitmask of (dim + 31) / 32 words where bit (i & 31) of mask[i >> 5]
- * admits token i. With temperature <= 0, selects the masked finite argmax;
- * with temperature > 0, draws from FP64 softmax(logits / temperature) with
- * uniform u in [0, 1). `scratch` holds HY4_SAMPLE_SCRATCH_BYTES device bytes;
- * writes *out (host) and synchronizes stream. */
+ * ds41-gufo-extension (ds41_v41_sample_row, E131). `mask` (nullable) is a
+ * device bitmask of (dim + 31) / 32 words: bit (i & 31) of word i >> 5 admits
+ * token i. With temperature <= 0, selects the masked finite argmax; with
+ * temperature > 0, draws from softmax(logits / temperature) as hy4_head_select
+ * does for `seed`. out->argmax is the unmasked, noise-free argmax. `scratch`
+ * holds HY4_SAMPLE_SCRATCH_BYTES device bytes; writes *out (host) and
+ * synchronizes stream. */
 #define HY4_SAMPLE_SCRATCH_BYTES 4096u
 struct hy4_sample_result {
   int32_t token;
@@ -482,7 +483,7 @@ struct hy4_sample_result {
   int32_t argmax;
 };
 int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
-                   float temperature, double u, void* scratch,
+                   float temperature, uint64_t seed, void* scratch,
                    struct hy4_sample_result* out, hipStream_t stream);
 /* dst [blocks] = Q8_0 blocks of src [blocks * 32] binary16 values:
  * d = max |v| / 127 (binary16), q = v / d rounded to nearest even. */
