@@ -934,8 +934,6 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
       logits_gen_ != model_->logits_gen_)
     return false;
   const bool filtered = top_k > 0 || top_p < 1.0f || min_p > 0.0f;
-  if (filtered && !model_->head_.sketch)
-    return false;
   const std::uint32_t vocab = model_->config_.n_vocab;
   const std::uint32_t expected_words = (vocab + 31) / 32;
   hipStream_t st = model_->stream_;
@@ -955,22 +953,23 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
       model_->sample_mask_words_.assign(mask, mask + expected_words);
     }
   }
+  const std::uint64_t seed = std::bit_cast<std::uint64_t>(u);
   if (const auto& head = model_->head_; head.sketch) {
     std::int32_t drawn = -1;
-    const int rc =
-        filtered ? hy4_head_sample_filtered(
-                       static_cast<const std::uint16_t*>(
-                           model_->weights_.output.data),
-                       vocab, head.x, logits_row0_ + row,
-                       mask ? model_->sample_mask_ : nullptr, temperature,
-                       top_k, top_p, min_p, min_keep, u, head.scratch,
-                       model_->argmax_dev_, st)
-                 : hy4_head_select(static_cast<const std::uint16_t*>(
-                                       model_->weights_.output.data),
-                                   vocab, head.x, logits_row0_ + row, 1,
-                                   mask ? model_->sample_mask_ : nullptr,
-                                   temperature, std::bit_cast<std::uint64_t>(u),
-                                   head.scratch, model_->argmax_dev_, st);
+    const int rc = filtered
+                       ? hy4_head_sample_filtered(
+                             static_cast<const std::uint16_t*>(
+                                 model_->weights_.output.data),
+                             vocab, head.x, logits_row0_ + row,
+                             mask ? model_->sample_mask_ : nullptr, temperature,
+                             top_k, top_p, min_p, min_keep, seed, head.scratch,
+                             model_->argmax_dev_, st)
+                       : hy4_head_select(static_cast<const std::uint16_t*>(
+                                             model_->weights_.output.data),
+                                         vocab, head.x, logits_row0_ + row, 1,
+                                         mask ? model_->sample_mask_ : nullptr,
+                                         temperature, seed, head.scratch,
+                                         model_->argmax_dev_, st);
     if (rc != 0 ||
         hipMemcpyAsync(model_->argmax_host_, model_->argmax_dev_,
                        sizeof(std::int32_t), hipMemcpyDeviceToHost,
@@ -988,9 +987,16 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
   const float* row_ptr =
       model_->decode_scratch_->logits + std::size_t{logits_row0_ + row} * vocab;
   auto* out = static_cast<hy4_sample_result*>(model_->sample_out_host_);
-  if (hy4_sample_row(row_ptr, vocab, mask ? model_->sample_mask_ : nullptr,
-                     temperature, std::bit_cast<std::uint64_t>(u),
-                     model_->sample_scratch_, out, st) != 0)
+  const int rc =
+      filtered
+          ? hy4_sample_row_filtered(row_ptr, vocab,
+                                    mask ? model_->sample_mask_ : nullptr,
+                                    temperature, top_k, top_p, min_p, min_keep,
+                                    seed, model_->sample_scratch_, out, st)
+          : hy4_sample_row(row_ptr, vocab,
+                           mask ? model_->sample_mask_ : nullptr, temperature,
+                           seed, model_->sample_scratch_, out, st);
+  if (rc != 0)
     return false;
   if (out->degenerate || out->token < 0 ||
       static_cast<std::uint32_t>(out->token) >= vocab)

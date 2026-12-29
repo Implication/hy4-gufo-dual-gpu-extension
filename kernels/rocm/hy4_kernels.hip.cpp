@@ -2622,6 +2622,12 @@ __global__ void ArgmaxBatchPass2(const float* part_v, const int32_t* part_i,
 
 // Exact device sampling on one logit row, with hy4_head_select's noise.
 constexpr uint32_t kSampleBlocks = 128, kSampleThreads = 256;
+constexpr uint32_t kSampleMaxCand = 4096;
+
+struct SampleShard {
+  float score;
+  int32_t row;
+};
 
 struct SampleScratch {
   hy4_sample_result result;
@@ -2629,8 +2635,52 @@ struct SampleScratch {
   int32_t arg[kSampleBlocks];
   float raw_max[kSampleBlocks];
   int32_t raw_arg[kSampleBlocks];
+  SampleShard nom[2 * kSampleBlocks];
+  SampleShard cand[kSampleMaxCand];
+  double z_below[kSampleBlocks];
+  uint32_t count;
+  float threshold;
+  float mx;
 };
 static_assert(sizeof(SampleScratch) <= HY4_SAMPLE_SCRATCH_BYTES);
+
+__device__ __forceinline__ bool SampleShardBetter(const SampleShard& a,
+                                                  const SampleShard& b) {
+  return a.row >= 0 && (b.row < 0 || a.score > b.score ||
+                        (a.score == b.score && a.row < b.row));
+}
+
+__device__ __forceinline__ void SampleTournament(SampleShard* e) {
+  __syncthreads();
+  for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
+    if (threadIdx.x < o &&
+        SampleShardBetter(e[threadIdx.x + o], e[threadIdx.x]))
+      e[threadIdx.x] = e[threadIdx.x + o];
+    __syncthreads();
+  }
+}
+
+template<uint32_t kN>
+__device__ __forceinline__ void SampleBitonicSort(SampleShard* a) {
+  for (uint32_t k = 2; k <= kN; k <<= 1) {
+    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+      for (uint32_t i = threadIdx.x; i < kN; i += kSampleThreads) {
+        const uint32_t ixj = i ^ j;
+        if (ixj > i) {
+          const bool asc = (i & k) == 0;
+          const bool swap = asc ? SampleShardBetter(a[ixj], a[i])
+                                : SampleShardBetter(a[i], a[ixj]);
+          if (swap) {
+            const SampleShard tmp = a[i];
+            a[i] = a[ixj];
+            a[ixj] = tmp;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
 
 __device__ __forceinline__ float SampleLogit(const float* logits,
                                              const uint32_t* mask, uint32_t i) {
@@ -2691,24 +2741,342 @@ __global__ void __launch_bounds__(kSampleThreads)
   }
 }
 
-__device__ void SampleGlobalMax(const float* max, const int32_t* arg, float* v,
-                                int32_t* a) {
-  *v = -INFINITY;
-  *a = -1;
-  for (uint32_t b = 0; b < kSampleBlocks; ++b)
-    if (SampleBetter(max[b], arg[b], *v, *a))
-      *v = max[b], *a = arg[b];
+__global__ void __launch_bounds__(kSampleBlocks)
+    SampleFinishKernel(SampleScratch* s) {
+  __shared__ float sv[kSampleBlocks], rv[kSampleBlocks];
+  __shared__ int32_t sa[kSampleBlocks], ra[kSampleBlocks];
+  const uint32_t tid = threadIdx.x;
+  sv[tid] = s->max[tid];
+  sa[tid] = s->arg[tid];
+  rv[tid] = s->raw_max[tid];
+  ra[tid] = s->raw_arg[tid];
+  __syncthreads();
+  for (uint32_t o = kSampleBlocks / 2; o > 0; o >>= 1) {
+    if (tid < o) {
+      if (SampleBetter(sv[tid + o], sa[tid + o], sv[tid], sa[tid]))
+        sv[tid] = sv[tid + o], sa[tid] = sa[tid + o];
+      if (SampleBetter(rv[tid + o], ra[tid + o], rv[tid], ra[tid]))
+        rv[tid] = rv[tid + o], ra[tid] = ra[tid + o];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    hy4_sample_result r{sa[0], sa[0] < 0 ? 1 : 0, ra[0]};
+    s->result = r;
+  }
 }
 
-__global__ void SampleFinishKernel(SampleScratch* s) {
+// Pass 1 of filtered unscreened sampling: per-block raw argmax + top-2 allowed
+// logits per block (256 nominees total).
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterNominateKernel(const float* __restrict__ logits,
+                               const uint32_t* __restrict__ mask, uint32_t n,
+                               SampleScratch* __restrict__ s) {
+  __shared__ SampleShard e[kSampleThreads];
+  __shared__ float rv[kSampleThreads];
+  __shared__ int32_t ra[kSampleThreads];
+  uint32_t lo, hi;
+  SampleSpan(n, blockIdx.x, &lo, &hi);
+  float rw = -INFINITY;
+  int32_t rb = -1;
+  SampleShard best1{0.0f, -1}, best2{0.0f, -1};
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
+    const float x = logits[i];
+    if (!isfinite(x))
+      continue;
+    if (SampleBetter(x, (int32_t)i, rw, rb))
+      rw = x, rb = (int32_t)i;
+    if (!isfinite(SampleLogit(logits, mask, i)))
+      continue;
+    const SampleShard c{x, (int32_t)i};
+    if (SampleShardBetter(c, best1)) {
+      best2 = best1;
+      best1 = c;
+    } else if (SampleShardBetter(c, best2)) {
+      best2 = c;
+    }
+  }
+  rv[threadIdx.x] = rw;
+  ra[threadIdx.x] = rb;
+  e[threadIdx.x] = best1;
+  __syncthreads();
+  for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
+    if (threadIdx.x < o) {
+      if (SampleBetter(rv[threadIdx.x + o], ra[threadIdx.x + o],
+                       rv[threadIdx.x], ra[threadIdx.x]))
+        rv[threadIdx.x] = rv[threadIdx.x + o],
+        ra[threadIdx.x] = ra[threadIdx.x + o];
+      if (SampleShardBetter(e[threadIdx.x + o], e[threadIdx.x]))
+        e[threadIdx.x] = e[threadIdx.x + o];
+    }
+    __syncthreads();
+  }
+  const SampleShard top1 = e[0];
+  e[threadIdx.x] = (best1.row == top1.row) ? best2 : best1;
+  SampleTournament(e);
+  if (threadIdx.x == 0) {
+    s->raw_max[blockIdx.x] = rv[0];
+    s->raw_arg[blockIdx.x] = ra[0];
+    s->nom[2 * blockIdx.x] = top1;
+    s->nom[2 * blockIdx.x + 1] = e[0];
+  }
+}
+
+// Pass 2: sorts the 256 nominees and selects the candidate threshold.
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterThresholdKernel(int32_t top_k, int32_t min_keep,
+                                float temperature, float top_p, float min_p,
+                                SampleScratch* __restrict__ s) {
+  __shared__ SampleShard a[2 * kSampleBlocks];
+  if (threadIdx.x == 0)
+    s->count = 0;
+  if (threadIdx.x < kSampleBlocks)
+    s->z_below[threadIdx.x] = 0.0;
+  a[threadIdx.x] = s->nom[threadIdx.x];
+  __syncthreads();
+  SampleBitonicSort<2 * kSampleBlocks>(a);
   if (threadIdx.x != 0)
     return;
-  hy4_sample_result r{-1, 0, -1};
-  float v;
-  SampleGlobalMax(s->max, s->arg, &v, &r.token);
-  r.degenerate = r.token < 0 ? 1 : 0;
-  SampleGlobalMax(s->raw_max, s->raw_arg, &v, &r.argmax);
-  s->result = r;
+  if (a[0].row < 0) {
+    s->threshold = -INFINITY;
+    s->mx = 0.0f;
+    return;
+  }
+  const float mx = a[0].score;
+  s->mx = mx;
+  if (top_k > 0) {
+    const uint32_t keep = (uint32_t)(top_k > min_keep ? top_k : min_keep);
+    const SampleShard kth = a[keep - 1];
+    float thr =
+        kth.row < 0 ? -INFINITY : kth.score - 1e-5f * (1.0f + fabsf(kth.score));
+    if (top_p >= 1.0f && min_p > 0.0f && min_keep <= 1) {
+      const float mp_thr =
+          mx + temperature * logf(min_p) - 1e-5f * (1.0f + fabsf(mx));
+      if (mp_thr > thr)
+        thr = mp_thr;
+    }
+    s->threshold = thr;
+  } else if (top_p < 1.0f) {
+    const float inv_t = 1.0f / temperature;
+    uint32_t valid = 0;
+    float z_nom = 0.0f;
+    while (valid < 2 * kSampleBlocks && a[valid].row >= 0) {
+      z_nom += __expf((a[valid].score - mx) * inv_t);
+      ++valid;
+    }
+    const uint32_t floor_k =
+        (uint32_t)min_keep < valid ? (uint32_t)min_keep : valid;
+    const float target = top_p * z_nom;
+    float cum = 0.0f;
+    uint32_t k_nom = 0;
+    while (k_nom < valid) {
+      cum += __expf((a[k_nom].score - mx) * inv_t);
+      ++k_nom;
+      if (k_nom >= floor_k && cum >= target)
+        break;
+    }
+    uint32_t idx = k_nom + 16u;
+    if (idx < 31u)
+      idx = 31u;
+    if (idx < floor_k)
+      idx = floor_k;
+    if (idx >= valid)
+      idx = valid - 1u;
+    float tau = a[idx].score;
+    const float tail_eps = fmaxf(1e-6f, (1.0f - top_p) * 0.005f);
+    const float tau_eps = mx + temperature * logf(tail_eps);
+    if (tau_eps < tau)
+      tau = tau_eps;
+    s->threshold = tau - 1e-5f * (1.0f + fabsf(tau));
+  } else {
+    s->threshold = mx + temperature * logf(min_p) - 1e-5f * (1.0f + fabsf(mx));
+  }
+}
+
+// Pass 3: collects all allowed rows >= threshold into s->cand and (when
+// track_below == 1) sums exact exp((x - mx) / T) for allowed rows < threshold.
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterCollectKernel(const float* __restrict__ logits,
+                              const uint32_t* __restrict__ mask, uint32_t n,
+                              int track_below, float temperature,
+                              SampleScratch* __restrict__ s) {
+  __shared__ double s_red[kSampleThreads];
+  uint32_t lo, hi;
+  SampleSpan(n, blockIdx.x, &lo, &hi);
+  const float threshold = s->threshold;
+  const float mx_f = s->mx;
+  const double mx = (double)mx_f;
+  const float inv_t_f = track_below ? 1.0f / temperature : 0.0f;
+  const double inv_t = track_below ? 1.0 / (double)temperature : 0.0;
+  double my_below = 0.0;
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
+    const float x = SampleLogit(logits, mask, i);
+    if (!isfinite(x))
+      continue;
+    if (!(x < threshold)) {
+      const uint32_t dst = atomicAdd(&s->count, 1u);
+      if (dst < kSampleMaxCand)
+        s->cand[dst] = SampleShard{x, (int32_t)i};
+    } else if (track_below && (x - mx_f) * inv_t_f > -30.0f) {
+      my_below += exp(((double)x - mx) * inv_t);
+    }
+  }
+  if (track_below) {
+    s_red[threadIdx.x] = my_below;
+    __syncthreads();
+    for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
+      if (threadIdx.x < o)
+        s_red[threadIdx.x] += s_red[threadIdx.x + o];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0)
+      s->z_below[blockIdx.x] = s_red[0];
+  }
+}
+
+// Pass 4: adaptively sorts surviving candidates, applies top_k -> top_p ->
+// min_p, and draws via Gumbel-max for `seed`.
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterFinishKernel(float temperature, int32_t top_k, float top_p,
+                             float min_p, int32_t min_keep, int track_below,
+                             uint64_t seed, SampleScratch* __restrict__ s) {
+  __shared__ SampleShard a[kSampleMaxCand];
+  __shared__ SampleShard pick[kSampleThreads];
+  __shared__ uint32_t s_keep;
+  __shared__ int32_t s_raw_arg;
+
+  // Reduce raw argmax across kSampleBlocks in parallel.
+  if (threadIdx.x < kSampleBlocks)
+    pick[threadIdx.x] =
+        SampleShard{s->raw_max[threadIdx.x], s->raw_arg[threadIdx.x]};
+  else
+    pick[threadIdx.x] = SampleShard{0.0f, -1};
+  SampleTournament(pick);
+  if (threadIdx.x == 0)
+    s_raw_arg = pick[0].row;
+
+  const uint32_t n = s->count;
+  if (n == 0 || n > kSampleMaxCand) {
+    if (threadIdx.x == 0)
+      s->result = hy4_sample_result{-1, 1, s_raw_arg};
+    return;
+  }
+  const uint32_t sort_n = n <= 64u     ? 64u
+                          : n <= 256u  ? 256u
+                          : n <= 1024u ? 1024u
+                                       : kSampleMaxCand;
+  for (uint32_t i = threadIdx.x; i < sort_n; i += kSampleThreads)
+    a[i] = i < n ? s->cand[i] : SampleShard{0.0f, -1};
+  __syncthreads();
+  if (sort_n == 64u)
+    SampleBitonicSort<64u>(a);
+  else if (sort_n == 256u)
+    SampleBitonicSort<256u>(a);
+  else if (sort_n == 1024u)
+    SampleBitonicSort<1024u>(a);
+  else
+    SampleBitonicSort<kSampleMaxCand>(a);
+
+  if (threadIdx.x == 0) {
+    const uint32_t min_k = min_keep > 1 ? (uint32_t)min_keep : 1u;
+    uint32_t keep = n;
+    const uint32_t floor_k = min_k < keep ? min_k : keep;
+    const double inv_t = 1.0 / (double)temperature;
+    const double mx = (double)a[0].score;
+    bool ok = true;
+    if (track_below) {
+      double z_below = 0.0;
+      for (uint32_t b = 0; b < kSampleBlocks; ++b)
+        z_below += s->z_below[b];
+      double z_cand = 0.0;
+      for (uint32_t i = 0; i < n; ++i)
+        z_cand += exp(((double)a[i].score - mx) * inv_t);
+      const double z_total = z_cand + z_below;
+      if (!(z_total > 0.0) || !isfinite(z_total)) {
+        ok = false;
+      } else {
+        const double target = (double)top_p * z_total;
+        double cum = 0.0;
+        uint32_t tp_keep = 0;
+        while (tp_keep < n) {
+          cum += exp(((double)a[tp_keep].score - mx) * inv_t);
+          ++tp_keep;
+          if (tp_keep >= floor_k && cum >= target)
+            break;
+        }
+        // If even all n collected rows didn't reach target, fall back to host.
+        if (cum < target && tp_keep == n && z_below > 0.0) {
+          ok = false;
+        } else {
+          keep = tp_keep;
+          if (min_p > 0.0f && keep > 1) {
+            const double thr = (double)temperature * log((double)min_p);
+            uint32_t mp_keep = 0;
+            while (mp_keep < keep && (double)a[mp_keep].score - mx >= thr)
+              ++mp_keep;
+            const uint32_t mp_floor = min_k < keep ? min_k : keep;
+            keep = mp_keep > mp_floor ? mp_keep : mp_floor;
+          }
+        }
+      }
+    } else {
+      if (top_k > 0) {
+        const uint32_t tk =
+            (uint32_t)top_k > floor_k ? (uint32_t)top_k : floor_k;
+        if (tk < keep)
+          keep = tk;
+      }
+      if (top_p < 1.0f && keep > 1) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < keep; ++i)
+          sum += exp(((double)a[i].score - mx) * inv_t);
+        if (!(sum > 0.0) || !isfinite(sum)) {
+          ok = false;
+        } else {
+          const double target = (double)top_p * sum;
+          double cum = 0.0;
+          uint32_t tp_keep = 0;
+          while (tp_keep < keep) {
+            cum += exp(((double)a[tp_keep].score - mx) * inv_t);
+            ++tp_keep;
+            if (tp_keep >= floor_k && cum >= target)
+              break;
+          }
+          keep = tp_keep;
+        }
+      }
+      if (ok && min_p > 0.0f && keep > 1) {
+        const double thr = (double)temperature * log((double)min_p);
+        uint32_t mp_keep = 0;
+        while (mp_keep < keep && (double)a[mp_keep].score - mx >= thr)
+          ++mp_keep;
+        const uint32_t mp_floor = min_k < keep ? min_k : keep;
+        keep = mp_keep > mp_floor ? mp_keep : mp_floor;
+      }
+    }
+    s_keep = ok ? keep : 0u;
+  }
+  __syncthreads();
+  const uint32_t keep = s_keep;
+  if (keep == 0u) {
+    if (threadIdx.x == 0)
+      s->result = hy4_sample_result{-1, 1, s_raw_arg};
+    return;
+  }
+  SampleShard mine{0.0f, -1};
+  for (uint32_t i = threadIdx.x; i < keep; i += kSampleThreads) {
+    const float sc =
+        a[i].score + temperature * Hy4Gumbel(seed, (uint32_t)a[i].row);
+    const SampleShard c{sc, a[i].row};
+    if (isfinite(sc) && SampleShardBetter(c, mine))
+      mine = c;
+  }
+  pick[threadIdx.x] = mine;
+  SampleTournament(pick);
+  if (threadIdx.x == 0) {
+    const int32_t tok = pick[0].row;
+    s->result = hy4_sample_result{tok, tok < 0 ? 1 : 0, s_raw_arg};
+  }
 }
 
 // Q8_0 blocks of 32 binary16 values: d = max |v| / 127, q = round(v / d).
@@ -4469,7 +4837,41 @@ int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
   auto* s = static_cast<SampleScratch*>(scratch);
   SampleMaxKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
       logits, mask, dim, temperature, seed, s);
-  SampleFinishKernel<<<1, 1, 0, stream>>>(s);
+  SampleFinishKernel<<<1, kSampleBlocks, 0, stream>>>(s);
+  if (hipMemcpyAsync(out, &s->result, sizeof(*out), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess)
+    return 1;
+  return Status();
+}
+
+int hy4_sample_row_filtered(const float* logits, uint32_t dim,
+                            const uint32_t* mask, float temperature,
+                            int32_t top_k, float top_p, float min_p,
+                            int32_t min_keep, uint64_t seed, void* scratch,
+                            struct hy4_sample_result* out, hipStream_t stream) {
+  if (!logits || !scratch || !out || dim == 0 || !(temperature > 0.0f))
+    return 1;
+  const int32_t eff_keep = min_keep > 1 ? min_keep : 1;
+  const bool by_top_k = top_k > 0 && top_k <= (int32_t)(2 * kSampleBlocks) &&
+                        eff_keep <= (int32_t)(2 * kSampleBlocks);
+  const bool by_min_p = top_k == 0 && min_p > 0.0f && min_p < 1.0f &&
+                        top_p >= 1.0f && eff_keep <= 1;
+  const bool by_top_p = top_k == 0 && top_p > 0.0f && top_p < 1.0f &&
+                        eff_keep <= (int32_t)(2 * kSampleBlocks);
+  if (!by_top_k && !by_min_p && !by_top_p)
+    return 1;
+  auto* s = static_cast<SampleScratch*>(scratch);
+  const int track_below = by_top_p ? 1 : 0;
+  SampleFilterNominateKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, s);
+  SampleFilterThresholdKernel<<<1, kSampleThreads, 0, stream>>>(
+      by_top_k ? top_k : 0, eff_keep, temperature, top_p, min_p, s);
+  SampleFilterCollectKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, track_below, temperature, s);
+  SampleFilterFinishKernel<<<1, kSampleThreads, 0, stream>>>(
+      temperature, by_top_k ? top_k : 0, top_p, min_p, eff_keep, track_below,
+      seed, s);
   if (hipMemcpyAsync(out, &s->result, sizeof(*out), hipMemcpyDeviceToHost,
                      stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess)

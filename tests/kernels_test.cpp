@@ -2983,10 +2983,12 @@ void TestHeadScreen() {
              Host(dout, 1)[0] == -1,
          "head select empty mask");
 
-  // Filtered sampling (top_k, top_k+top_p, min_p, combined) against exact ref.
+  // Filtered sampling (top_k, top_k+top_p, min_p, top_p alone, min_p+top_p,
+  // combined) with Gumbel-max on both screened BF16 head and unscreened logits.
   auto ref_filtered = [&](uint32_t row_t, bool masked, float temperature,
-                          int32_t top_k, float top_p, float min_p, double u) {
-    std::vector<std::pair<double, int32_t>> cand;
+                          int32_t top_k, float top_p, float min_p,
+                          uint64_t seed) {
+    std::vector<std::pair<float, int32_t>> cand;
     for (uint32_t i = 0; i < rows; ++i) {
       if (masked && !((mask[i / 32] >> (i % 32)) & 1u))
         continue;
@@ -2997,39 +2999,44 @@ void TestHeadScreen() {
     });
     if (top_k > 0 && static_cast<size_t>(top_k) < cand.size())
       cand.resize(static_cast<size_t>(top_k));
-    const double mx = cand[0].first;
-    const double inv_t = 1.0 / temperature;
+    const double mx = static_cast<double>(cand[0].first);
+    const double inv_t = 1.0 / static_cast<double>(temperature);
     if (top_p < 1.0f && cand.size() > 1) {
       double sum = 0.0;
       for (const auto& c : cand)
-        sum += std::exp((c.first - mx) * inv_t);
+        sum += std::exp((static_cast<double>(c.first) - mx) * inv_t);
       double cum = 0.0;
       size_t keep = 0;
       while (keep < cand.size()) {
-        cum += std::exp((cand[keep].first - mx) * inv_t);
+        cum += std::exp((static_cast<double>(cand[keep].first) - mx) * inv_t);
         ++keep;
-        if (cum >= top_p * sum)
+        if (cum >= static_cast<double>(top_p) * sum)
           break;
       }
       cand.resize(keep);
     }
     if (min_p > 0.0f && cand.size() > 1) {
-      const double thr = temperature * std::log(static_cast<double>(min_p));
+      const double thr = static_cast<double>(temperature) *
+                         std::log(static_cast<double>(min_p));
       size_t keep = 0;
-      while (keep < cand.size() && cand[keep].first - mx >= thr)
+      while (keep < cand.size() &&
+             static_cast<double>(cand[keep].first) - mx >= thr)
         ++keep;
       cand.resize(std::max<size_t>(1, keep));
     }
-    double total = 0.0;
-    for (const auto& c : cand)
-      total += std::exp((c.first - mx) * inv_t);
-    double acc = 0.0;
+    int32_t best_row = -1;
+    float best_sc = 0.0f;
     for (const auto& c : cand) {
-      acc += std::exp((c.first - mx) * inv_t);
-      if (acc >= u * total)
-        return c.second;
+      const float sc =
+          c.first +
+          temperature * HeadGumbel(seed, static_cast<uint32_t>(c.second));
+      if (best_row < 0 || sc > best_sc ||
+          (sc == best_sc && c.second < best_row)) {
+        best_sc = sc;
+        best_row = c.second;
+      }
     }
-    return cand.back().second;
+    return best_row;
   };
   struct FilterCase {
     int32_t top_k;
@@ -3037,22 +3044,50 @@ void TestHeadScreen() {
     float min_p;
   };
   const FilterCase fcases[] = {
-      {40, 1.0f, 0.0f},
-      {40, 0.9f, 0.0f},
-      {0, 1.0f, 0.05f},
-      {64, 0.95f, 0.05f},
+      {40, 1.0f, 0.0f}, {40, 0.9f, 0.0f}, {0, 1.0f, 0.05f},
+      {0, 0.9f, 0.0f},  {0, 0.9f, 0.05f}, {64, 0.95f, 0.05f},
   };
+  void* s_scratch = Device(std::vector<uint8_t>(HY4_SAMPLE_SCRATCH_BYTES));
+  int32_t ref_raw_argmax = -1;
+  float ref_raw_best = 0.0f;
+  for (uint32_t i = 0; i < rows; ++i) {
+    if (ref_raw_argmax < 0 || y[3 * rows + i] > ref_raw_best) {
+      ref_raw_best = y[3 * rows + i];
+      ref_raw_argmax = static_cast<int32_t>(i);
+    }
+  }
   for (const auto& fc : fcases) {
     for (const bool masked : {false, true}) {
-      for (const double u : {0.0, 0.13, 0.47, 0.89, 0.999}) {
+      for (uint64_t draw = 0; draw < 5; ++draw) {
+        const uint64_t seed = 0x3fe5a5a5deadbeefull + draw * 0x10001ull;
+        const int32_t want =
+            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, seed);
         Expect(hy4_head_sample_filtered(
                    dw, rows, dx, 3, masked ? dmask : nullptr, 0.9f, fc.top_k,
-                   fc.top_p, fc.min_p, 1, u, scratch, dout, nullptr) == 0,
+                   fc.top_p, fc.min_p, 1, seed, scratch, dout, nullptr) == 0,
                "head sample filtered status");
         const int32_t got = Host(dout, 1)[0];
-        const int32_t want =
-            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, u);
-        Expect(got == want, "head sample filtered exact match");
+        // Screened top_p may return -1 when its tail bound straddles a boundary
+        // (caller falls back to exact host Gumbel-max), otherwise must match.
+        if (got >= 0) {
+          Expect(got == want, "head sample filtered exact match");
+        } else {
+          Expect(fc.top_k == 0 && fc.top_p < 1.0f,
+                 "non-top_p filtered screen should not return -1");
+        }
+        hy4_sample_result sres{};
+        Expect(hy4_sample_row_filtered(dy + 3 * rows, rows,
+                                       masked ? dmask : nullptr, 0.9f, fc.top_k,
+                                       fc.top_p, fc.min_p, 1, seed, s_scratch,
+                                       &sres, nullptr) == 0,
+               "sample row filtered status");
+        Expect(sres.argmax == ref_raw_argmax, "sample row filtered raw argmax");
+        if (!sres.degenerate) {
+          Expect(sres.token == want, "sample row filtered exact match");
+        } else {
+          Expect(fc.top_k == 0 && fc.top_p < 1.0f,
+                 "non-top_p sample row filtered should not degenerate");
+        }
       }
     }
   }

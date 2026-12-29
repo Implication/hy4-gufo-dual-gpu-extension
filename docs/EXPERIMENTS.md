@@ -2617,3 +2617,40 @@ Main-stream `rocprofv3` forward-pass wall medians (ms/pass, 124 fewer dispatches
 
 `hy4_eval_probe --passcheck` 2, 4 and 8 report 0.0000 max logit difference across all 42 layers; all 11 `hy4flash.*` ctests
 pass. Retained.
+
+## E128: Certified screened `top_p`, GPU filtered sampling and shared drafter noise (2026-12-29)
+
+Tracing sampling across greedy, plain temperature and filtered (`top_k`, `top_p`, `min_p`) requests on Hy4.1 found four gaps:
+`top_p` without `top_k` fell back to the full 742 MB BF16 head (+3.1 ms/tok), `FilterFinishKernel` always bitonic-sorted
+4,096 shards (105 µs) while `ExactLogit` left half of each block's waves idle, unscreened heads (EXL3) had no GPU filtered
+sampler, and `DrawsWithGumbel` disabled DFly2.1 shared noise whenever any filter was active.
+
+Changes:
+
+- **2-row-parallel `ExactLogitHalf` and adaptive sort.** `RescoreKernel`, `FilterNominateKernel` and `FilterRescoreKernel`
+  score two rows in parallel across each block's eight waves (four waves per row, bit-identical to `hy4_gemv_float`).
+  `FilterFinishKernel` dispatches `BitonicSort` on 64, 256, 1,024 or 4,096 elements (105 → 18.4 µs).
+- **Exact certified screened `top_p` (and `min_p + top_p`).** When `top_k == 0` and `top_p < 1`, `FilterRescoreKernel`
+  accumulates exact weights of rescored rows below the threshold and a sound FP32 `__expf` upper bound on unscored rows
+  (skipping `d < -20`), and `FilterFinishKernel` certifies `min(k_min, mp_cap) == min(k_max, mp_cap)` before drawing,
+  falling back to the host copy only when a boundary straddles.
+- **Unscreened GPU filtered sampling.** Parallelized `SampleFinishKernel` across 128 threads and added
+  `hy4_sample_row_filtered` (`top_k`, `top_p`, `min_p` + Gumbel-max) for EXL3.
+- **Shared Gumbel-max noise for filtered draws.** `FilterFinishKernel`, `hy4_sample_row_filtered` and host fallback
+  `GumbelFilteredDraw` draw `argmax (logit + T * Hy4Gumbel(seed, id))` over the exact filtered set, enabling DFly2.1
+  shared noise for all `temperature > 0` requests without `logprobs` or penalties. Seeds give other replies than before.
+
+Through `gufo serve` on HaloTQ 4.0 bpw (160 tokens, seed 123, one run each):
+
+| sampling config | AR before | AR after | DFly2.1 before | DFly2.1 after |
+| --- | ---: | ---: | ---: | ---: |
+| greedy (`t=0`) | 26.02 | 25.98 | 29.79 | 29.79 |
+| plain (`t=0.9`) | 26.03 | 26.03 | 30.82 | 30.82 |
+| `top_k=40, top_p=0.9` (`t=0.7`) | 25.67 | 25.72 | 28.19 | 29.53 (+4.8%) |
+| `top_p=0.9` only (`t=0.7`) | 24.07 | 25.31 (+5.2%) | 27.10 | 28.99 (+7.0%) |
+| `min_p=0.05` only (`t=0.7`) | 26.03 | 26.08 | 27.83 | 30.02 (+7.9%) |
+| `min_p=0.05 + top_p=0.9` (`t=0.7`) | 24.09 | 25.71 (+6.7%) | 27.03 | 29.58 (+9.4%) |
+
+On EXL3 4.0 bpw after the change, AR decode runs at 24.46-24.51 tok/s across all four filtered configs (level with greedy
+24.40 and plain 24.49) and 26.66-26.93 tok/s with DFly2.1. All 11 `hy4flash.*` ctests pass, including exact host-reference
+checks for screened `top_p`, `min_p + top_p` and `hy4_sample_row_filtered`. Retained.

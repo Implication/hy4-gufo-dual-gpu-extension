@@ -476,7 +476,7 @@ int hy4_argmax_rows(const float* x, uint32_t rows, uint32_t dim, float* work,
  * does for `seed`. out->argmax is the unmasked, noise-free argmax. `scratch`
  * holds HY4_SAMPLE_SCRATCH_BYTES device bytes; writes *out (host) and
  * synchronizes stream. */
-#define HY4_SAMPLE_SCRATCH_BYTES 4096u
+#define HY4_SAMPLE_SCRATCH_BYTES 65536u
 struct hy4_sample_result {
   int32_t token;
   int32_t degenerate;
@@ -485,6 +485,15 @@ struct hy4_sample_result {
 int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
                    float temperature, uint64_t seed, void* scratch,
                    struct hy4_sample_result* out, hipStream_t stream);
+/* Filtered device sampling on one resident logit row [dim] (top_k, top_p,
+ * min_p in Gufo's order) using Gumbel-max for `seed` over the surviving set.
+ * Sets out->degenerate = 1 when no row qualifies or too many candidates survive
+ * the threshold (caller falls back to host Gumbel-max on the same seed). */
+int hy4_sample_row_filtered(const float* logits, uint32_t dim,
+                            const uint32_t* mask, float temperature,
+                            int32_t top_k, float top_p, float min_p,
+                            int32_t min_keep, uint64_t seed, void* scratch,
+                            struct hy4_sample_result* out, hipStream_t stream);
 /* dst [blocks] = Q8_0 blocks of src [blocks * 32] binary16 values:
  * d = max |v| / 127 (binary16), q = v / d rounded to nearest even. */
 int hy4_quantize_q8_0_half(const uint16_t* src, uint64_t blocks, void* dst,
@@ -612,14 +621,16 @@ int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
                     uint32_t first, uint32_t n, const uint32_t* mask,
                     float temperature, uint64_t seed, void* scratch,
                     int32_t* out, hipStream_t stream);
-/* Filtered draw from screened input `row_idx` using uniform `u` in [0, 1).
- * Supports top_k (1..256, with optional top_p and min_p) and min_p alone
- * (top_k == 0, top_p >= 1, min_keep <= 1). Writes the chosen row to `*out`,
- * or -1 when no row qualifies or too many rows survive the bound. */
+/* Filtered draw from screened input `row_idx` using Gumbel-max for `seed` over
+ * the surviving set (top_k -> top_p -> min_p in Gufo's order). Supports top_k
+ * (1..256), min_p alone, and exact certified top_p (with optional min_p).
+ * Writes the chosen row to `*out`, or -1 when no row qualifies, too many rows
+ * survive, or top_p's tail bound is inconclusive (caller falls back to exact
+ * host Gumbel-max on the same seed). */
 int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
                              uint32_t row_idx, const uint32_t* mask,
                              float temperature, int32_t top_k, float top_p,
-                             float min_p, int32_t min_keep, double u,
+                             float min_p, int32_t min_keep, uint64_t seed,
                              void* scratch, int32_t* out, hipStream_t stream);
 /* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
  * with 0 bytes) and discards them, so that they are in the last-level cache

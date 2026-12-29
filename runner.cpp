@@ -1037,11 +1037,10 @@ private:
     return stop;
   }
 
-  // Whether TryDeviceSample draws with hy4_head_select's noise.
+  // Whether TryDeviceSample draws with hy4_head_select's Gumbel-max noise.
   static bool DrawsWithGumbel(const sampling::SamplerState& sampler) {
     const auto& cfg = sampler.config();
-    return cfg.temperature > 0.0f && !cfg.logprobs && cfg.top_k == 0 &&
-           cfg.top_p == 1.0f && cfg.min_p <= 0.0f && !cfg.penalties_enabled();
+    return cfg.temperature > 0.0f && !cfg.logprobs && !cfg.penalties_enabled();
   }
 
   // The uniforms the plan's sampler will draw after its anchor, one per draft.
@@ -1294,21 +1293,91 @@ private:
     return view_match;
   }
 
-  // hy4_head_select on host logits; `mask` (nullable) admits tokens.
-  static std::optional<std::int32_t> GumbelDraw(std::span<const float> logits,
-                                                const std::uint32_t* mask,
-                                                float temperature,
-                                                std::uint64_t seed) {
-    std::optional<std::int32_t> best;
-    float best_score = 0.0f;
+  // Host equivalent of hy4_head_select / hy4_head_sample_filtered /
+  // hy4_sample_row_filtered: applies top_k -> top_p -> min_p in Gufo's order
+  // and draws via Gumbel-max for `seed`; `mask` (nullable) admits tokens.
+  static std::optional<std::int32_t> GumbelFilteredDraw(
+      std::span<const float> logits, const std::uint32_t* mask,
+      float temperature, std::int32_t top_k, float top_p, float min_p,
+      std::int32_t min_keep, std::uint64_t seed) {
+    const bool filtered = top_k > 0 || top_p < 1.0f || min_p > 0.0f;
+    if (!filtered) {
+      std::optional<std::int32_t> best;
+      float best_score = 0.0f;
+      for (std::uint32_t i = 0; i < logits.size(); ++i) {
+        if (!std::isfinite(logits[i]) ||
+            (mask && ((mask[i >> 5] >> (i & 31)) & 1u) == 0))
+          continue;
+        const float score = logits[i] + temperature * Hy4Gumbel(seed, i);
+        if (std::isfinite(score) && (!best || score > best_score)) {
+          best = static_cast<std::int32_t>(i);
+          best_score = score;
+        }
+      }
+      return best;
+    }
+    struct Entry {
+      float score;
+      std::int32_t id;
+    };
+    std::vector<Entry> cand;
+    cand.reserve(logits.size());
     for (std::uint32_t i = 0; i < logits.size(); ++i) {
       if (!std::isfinite(logits[i]) ||
           (mask && ((mask[i >> 5] >> (i & 31)) & 1u) == 0))
         continue;
-      const float score = logits[i] + temperature * Hy4Gumbel(seed, i);
-      if (!best || score > best_score) {
-        best = static_cast<std::int32_t>(i);
-        best_score = score;
+      cand.push_back({logits[i], static_cast<std::int32_t>(i)});
+    }
+    if (cand.empty())
+      return std::nullopt;
+    std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
+      return a.score != b.score ? a.score > b.score : a.id < b.id;
+    });
+    const std::size_t min_k =
+        min_keep > 1 ? static_cast<std::size_t>(min_keep) : 1u;
+    std::size_t keep = cand.size();
+    const std::size_t floor_k = std::min(min_k, keep);
+    if (top_k > 0)
+      keep = std::min(keep, std::max(static_cast<std::size_t>(top_k), floor_k));
+    const double mx = static_cast<double>(cand[0].score);
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    if (top_p < 1.0f && keep > 1) {
+      double sum = 0.0;
+      for (std::size_t i = 0; i < keep; ++i)
+        sum += std::exp((static_cast<double>(cand[i].score) - mx) * inv_t);
+      if (!(sum > 0.0) || !std::isfinite(sum))
+        return std::nullopt;
+      const double target = static_cast<double>(top_p) * sum;
+      double cum = 0.0;
+      std::size_t tp_keep = 0;
+      while (tp_keep < keep) {
+        cum +=
+            std::exp((static_cast<double>(cand[tp_keep].score) - mx) * inv_t);
+        ++tp_keep;
+        if (tp_keep >= floor_k && cum >= target)
+          break;
+      }
+      keep = tp_keep;
+    }
+    if (min_p > 0.0f && keep > 1) {
+      const double thr = static_cast<double>(temperature) *
+                         std::log(static_cast<double>(min_p));
+      std::size_t mp_keep = 0;
+      while (mp_keep < keep &&
+             static_cast<double>(cand[mp_keep].score) - mx >= thr)
+        ++mp_keep;
+      keep = std::max(mp_keep, std::min(min_k, keep));
+    }
+    std::optional<std::int32_t> best;
+    float best_score = 0.0f;
+    for (std::size_t i = 0; i < keep; ++i) {
+      const float sc =
+          cand[i].score +
+          temperature * Hy4Gumbel(seed, static_cast<std::uint32_t>(cand[i].id));
+      if (std::isfinite(sc) && (!best || sc > best_score ||
+                                (sc == best_score && cand[i].id < *best))) {
+        best = cand[i].id;
+        best_score = sc;
       }
     }
     return best;
@@ -1316,8 +1385,8 @@ private:
 
   // Device-side sampling without downloading logits: handles deferred draws,
   // forced tokens, unmodified/grammar-compatible argmax, cached-mask greedy
-  // and plain or grammar-constrained softmax draws. Returns false when host
-  // logits are required (logprobs, filters, penalties, uncached grammar state
+  // and plain or filtered (top_k, top_p, min_p) Gumbel-max draws. Returns false
+  // when host logits are required (logprobs, penalties, uncached grammar state
   // or degenerate softmax).
   static bool TryDeviceSample(Session& session,
                               std::optional<std::uint32_t> row,
@@ -1352,18 +1421,16 @@ private:
                  : session.DeviceSampleLast(mask->words.data(), nwords, 0.0f,
                                             0.0, out_token);
     }
-    const bool plain = cfg.temperature > 0.0f && cfg.top_k == 0 &&
-                       cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
-                       !cfg.penalties_enabled();
-    const bool screened_top_k = cfg.temperature > 0.0f && cfg.top_k > 0 &&
-                                cfg.top_k <= 256 && cfg.min_keep <= 256 &&
-                                !cfg.penalties_enabled();
-    const bool screened_min_p = cfg.temperature > 0.0f && cfg.top_k == 0 &&
-                                cfg.min_p > 0.0f && cfg.min_p < 1.0f &&
-                                cfg.top_p >= 1.0f && cfg.min_keep <= 1 &&
-                                !cfg.penalties_enabled();
-    if (!plain && !screened_top_k && !screened_min_p)
+    if (!DrawsWithGumbel(sampler))
       return false;
+    const bool plain = cfg.top_k == 0 && cfg.top_p == 1.0f && cfg.min_p <= 0.0f;
+    const bool dev_top_k =
+        cfg.top_k > 0 && cfg.top_k <= 256 && cfg.min_keep <= 256;
+    const bool dev_min_p = cfg.top_k == 0 && cfg.min_p > 0.0f &&
+                           cfg.min_p < 1.0f && cfg.top_p >= 1.0f &&
+                           cfg.min_keep <= 1;
+    const bool dev_top_p = cfg.top_k == 0 && cfg.top_p > 0.0f &&
+                           cfg.top_p < 1.0f && cfg.min_keep <= 256;
     std::shared_ptr<const sampling::TokenBitmask> mask;
     if (sampler.NeedsConstraintMask()) {
       mask = sampler.CachedConstraintBitmask();
@@ -1374,27 +1441,28 @@ private:
     const std::uint32_t* words = mask ? mask->words.data() : nullptr;
     const std::uint32_t nwords =
         mask ? static_cast<std::uint32_t>(mask->words.size()) : 0;
+    const bool try_dev = plain || dev_top_k || dev_min_p || dev_top_p;
     const bool ok =
-        row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
-                                   out_token, cfg.top_k, cfg.top_p, cfg.min_p,
-                                   cfg.min_keep)
-            : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
-                                       out_token, cfg.top_k, cfg.top_p,
-                                       cfg.min_p, cfg.min_keep);
+        try_dev &&
+        (row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
+                                    out_token, cfg.top_k, cfg.top_p, cfg.min_p,
+                                    cfg.min_keep)
+             : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
+                                        out_token, cfg.top_k, cfg.top_p,
+                                        cfg.min_p, cfg.min_keep));
     if (ok)
       return true;
-    if (DrawsWithGumbel(sampler)) {
-      // Another session's pass took the device rows: make hy4_head_select's
-      // draw from the host copy, so that a seed's reply does not depend on what
-      // else the server runs.
-      const std::span<const float> logits =
-          row ? session.PassLogits(*row)
-              : std::span<const float>(session.LastLogits());
-      if (const auto drawn = GumbelDraw(logits, words, cfg.temperature,
-                                        std::bit_cast<std::uint64_t>(u))) {
-        *out_token = *drawn;
-        return true;
-      }
+    // Device rows unavailable or filter fallback: draw with the exact same
+    // Gumbel-max rule on the host copy so replies stay seed-identical and match
+    // the drafter's shared noise.
+    const std::span<const float> logits =
+        row ? session.PassLogits(*row)
+            : std::span<const float>(session.LastLogits());
+    if (const auto drawn = GumbelFilteredDraw(
+            logits, words, cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p,
+            cfg.min_keep, std::bit_cast<std::uint64_t>(u))) {
+      *out_token = *drawn;
+      return true;
     }
     sampler.RestoreDrawState(saved);
     return false;
