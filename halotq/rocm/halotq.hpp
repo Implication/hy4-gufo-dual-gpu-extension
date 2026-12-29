@@ -53,13 +53,17 @@ struct HaloTqScratch {
 /// Dense linear y[rows][out] = x[rows][in] W^T (x from x_f32 or x_f16; output
 /// to y_f32 or y_f16). Optional `gate_y` applies gate_y *= sigmoid(out);
 /// optional `add` applies out += add. If `input_ready` is true, skips input
-/// quantization and reuses `scratch.{xq,xs}`.
-[[nodiscard]] bool HaloTqDense(
-    const HaloTqWeights& w, const float* x_f32, const __half* x_f16,
-    float* y_f32, __half* y_f16, std::uint32_t rows, bool batched,
-    const HaloTqScratch& scratch, hipStream_t stream,
-    float* gate_y = nullptr, const float* add = nullptr,
-    bool input_ready = false);
+/// quantization and reuses `scratch.{xq,xs}`. When `gate_y` and `quant_out`
+/// are both set (rows <= 16, !batched), fuses WHT128 + a8g128 quantization of
+/// `gate_y * sigmoid(out)` straight into `quant_out` without writing `gate_y`.
+[[nodiscard]] bool HaloTqDense(const HaloTqWeights& w, const float* x_f32,
+                               const __half* x_f16, float* y_f32, __half* y_f16,
+                               std::uint32_t rows, bool batched,
+                               const HaloTqScratch& scratch, hipStream_t stream,
+                               float* gate_y = nullptr,
+                               const float* add = nullptr,
+                               bool input_ready = false,
+                               const HaloTqScratch* quant_out = nullptr);
 
 /// Two dense linears over the same input x: quantizes x once, runs w1 and w2.
 [[nodiscard]] bool HaloTqDensePair(

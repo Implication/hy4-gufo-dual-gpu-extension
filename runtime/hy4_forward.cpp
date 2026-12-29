@@ -2076,11 +2076,28 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
         l.wv_b.data, s.att, s.attv, c.head_v, c.kv_lora, heads, n,
         std::uint64_t{heads} * c.kv_lora, c.kv_lora,
         std::uint64_t{heads} * c.head_v, c.head_v, st));
-    if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
-                    c.n_embd, n, ex, error))
-      return false;
-    if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
-      return false;
+    if (l.attn_gate.type == kTypeHaloTq && l.wo.type == kTypeHaloTq &&
+        ex.halotq_scratch) {
+      const std::uint32_t dim = heads * c.head_v;
+      auto* gate_xq = reinterpret_cast<std::uint32_t*>(s.gate);
+      const std::size_t xq_words = std::size_t{n} * (dim / 4U);
+      float* gate_xs = s.gate + xq_words;
+      const halotq::rocm::HaloTqScratch wo_scratch{
+          gate_xq, xq_words, gate_xs, std::size_t{n} * (dim / 128U)};
+      if (!halotq::rocm::HaloTqDense(
+              l.attn_gate.halotq, s.cur, nullptr, nullptr, nullptr, n, false,
+              *ex.halotq_scratch, st, s.attv, nullptr, false, &wo_scratch) ||
+          !halotq::rocm::HaloTqDense(l.wo.halotq, nullptr, nullptr, s.y,
+                                     nullptr, n, false, wo_scratch, st, nullptr,
+                                     nullptr, /*input_ready=*/true))
+        return Fail(error, "hy4: HaloTQ fused attn_gate+wo failed");
+    } else {
+      if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
+                      c.n_embd, n, ex, error))
+        return false;
+      if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
+        return false;
+    }
     if (n <= kReadAheadTokens && il >= c.n_dense_lead)
       m.ReadAhead(kReadAheadShared, l.gate_shexp, &l.up_shexp);
   }

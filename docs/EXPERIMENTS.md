@@ -2573,3 +2573,47 @@ the learned positions, which were in host memory before.
 
 Not taken from Gufo: encoding several small images together and splitting the work into submissions of 0.1 s, which there also
 lets a request be cancelled. The largest image fits one pass of each kernel. Retained.
+
+## E127: HaloTQ decode and verify fusion, 2-tile chaining and tail-wave fix (2026-12-29)
+
+Tracing HaloTQ 4.0 bpw against EXL3 4.0 bpw on Hy4.1 found three kernel bottlenecks in decode and speculative verify:
+
+- **256-block tail wave in dense verify.** `HaloTqVerifyWmma16Kernel<1, 5>` used 120 VGPRs (6 blocks/CU = 240 blocks/wave on
+  40 CUs), spilling 16 of 256 blocks on `N=16384` into a second wave. Switching dense verify to 128-col/block 2-tile kernels
+  with register-chained `prev_w` removes the tail wave (`HaloTqDenseGemv2Row2Tile1D5Kernel` streaming-butterfly `SuDot4` at
+  `n=2`, `HaloTqVerifyWmma16TwoTileKernel` with exponent bias at `n=3..16`), and `HaloTqVerifyWmma16SplitKKernel` also adopts
+  the exponent bias.
+- **Fused `attn_gate -> WHT128 -> wo`.** `HaloTqDense` now accepts an optional `quant_out` scratch when `gate_y` is set
+  (`n <= 16`), computing `gate_y * sigmoid(out)` -> WHT128 -> `a8g128` straight into `s.gate` without writing back `s.attv`,
+  removing 42 `Wht128QuantA8` launches per pass.
+- **Fused MoE `gate+up+SwiGLU+WHT128` and O(1) LDS expert grouping.** Routed decode and verify (`n=1..16`) now fuse
+  `gate`, `up`, SwiGLU and WHT128 into one 256-thread 2-tile kernel (`SuDot4` at `n=1` and `n=2` B2_8, 2-tile WMMA at
+  `n=3..16`) writing quantized intermediates into `ffn_a` for a 2-tile `down` kernel, removing 41 `SwigluWht128QuantA8`
+  launches and `ffn_a`/`ffn_b` round-trips. `GroupVerifySlotsKernel` buckets `E <= 512` in LDS and zeroes invalid slots
+  directly, removing 41 `ZeroInvalidVerifySlotsKernel` launches.
+
+Rejected in microbenchmarks: `SuDot4` for `n >= 3` dense/MoE or Split-K `wo`, forcing 12 waves/EU on the 2-tile WMMA kernels
+(spilled 52-112 bytes), and 512-thread 1-tile fused MoE.
+
+`hy4_eval_probe` (`--screen-gen 64 --ctx 4096`) one-token decode: 25.65 → 25.86 tok/s (38.98 → 38.67 ms/tok; EXL3 24.29).
+Through `gufo serve` with DFly2.1 (`--context 8192`, 256 tokens per 1u prompt, 4x200 for 4u), one run each:
+
+| benchmark | before | after | EXL3 4.0 bpw |
+| --- | ---: | ---: | ---: |
+| 1u greedy prose / code / explain | 29.22 / 46.42 / 36.69 | 29.75 / 47.22 / 37.34 | 28.26 / 38.94 / 40.94 |
+| 1u t=0.9 prose / code / explain | 29.28 / 44.83 / 38.62 | 29.74 / 45.57 / 39.24 | 28.43 / 39.39 / 38.72 |
+| 4u t=0.9 prose (agg tok/s) | 56.50 | 57.60 | 53.33 |
+| `verify_ms` at 704 rounds (1u, identical picks) | 54.05 ms | 52.62 ms (-1.43 ms) | 54.06 ms |
+
+Main-stream `rocprofv3` forward-pass wall medians (ms/pass, 124 fewer dispatches per verify pass):
+
+| `n` | before | after | EXL3 4.0 bpw |
+| ---: | ---: | ---: | ---: |
+| 1 | 39.02 | 38.65 | 41.13 |
+| 2 | 47.66 | 46.09 | 48.61 |
+| 3 | 53.76 | 53.31 | 55.60 |
+| 4 | 59.59 | 58.76 | 62.65 |
+| 8 | 77.75 | 76.25 | 81.15 |
+
+`hy4_eval_probe --passcheck` 2, 4 and 8 report 0.0000 max logit difference across all 42 layers; all 11 `hy4flash.*` ctests
+pass. Retained.

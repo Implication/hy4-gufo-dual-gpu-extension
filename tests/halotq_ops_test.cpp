@@ -205,6 +205,87 @@ void TestDenseMode(int v, int step_bits, rocm::HaloTqScratch& sc,
         }
       }
     }
+    // Fused gate_y -> WHT128 -> quant_out must match separate gate_y +
+    // HaloTqQuantizeInput bit for bit (when not Split-K) and match M=1 fused
+    // bit for bit across M = 2, 3, 4, 8, 16 for all shapes, without modifying
+    // gate_y.
+    {
+      const bool ref_splitk = (N / 16U) < 512U && (K / 128U) >= 8U;
+      const std::size_t q_words = static_cast<std::size_t>(kRows) * (N / 4U);
+      const std::size_t s_floats = static_cast<std::size_t>(kRows) * (N / 128U);
+      std::uint32_t *dQRef = nullptr, *dQFused = nullptr;
+      float *dSRef = nullptr, *dSFused = nullptr;
+      CHECK_HIP(hipMalloc(&dQRef, q_words * 4));
+      CHECK_HIP(hipMalloc(&dQFused, q_words * 4));
+      CHECK_HIP(hipMalloc(&dSRef, s_floats * 4));
+      CHECK_HIP(hipMalloc(&dSFused, s_floats * 4));
+      rocm::HaloTqScratch q_ref{dQRef, q_words, dSRef, s_floats};
+      rocm::HaloTqScratch q_fused{dQFused, q_words, dSFused, s_floats};
+      std::vector<std::uint32_t> hQOne(q_words);
+      std::vector<float> hSOne(s_floats);
+      for (std::uint32_t r = 0; r < kRows; ++r) {
+        rocm::HaloTqScratch q_row{
+            dQFused + static_cast<std::size_t>(r) * (N / 4U), N / 4U,
+            dSFused + static_cast<std::size_t>(r) * (N / 128U), N / 128U};
+        CHECK(rocm::HaloTqDense(w, dX + static_cast<std::size_t>(r) * K,
+                                nullptr, nullptr, nullptr, 1, false, sc, st,
+                                dSide + static_cast<std::size_t>(r) * N,
+                                nullptr, false, &q_row),
+              "HaloTqDense (fused M=1) failed");
+      }
+      CHECK_HIP(hipStreamSynchronize(st));
+      CHECK_HIP(
+          hipMemcpy(hQOne.data(), dQFused, q_words * 4, hipMemcpyDeviceToHost));
+      CHECK_HIP(hipMemcpy(hSOne.data(), dSFused, s_floats * 4,
+                          hipMemcpyDeviceToHost));
+      for (const std::uint32_t m : {1U, 2U, 3U, 4U, 8U, 16U}) {
+        const std::size_t m_out = static_cast<std::size_t>(m) * N;
+        const std::size_t m_qw = static_cast<std::size_t>(m) * (N / 4U);
+        const std::size_t m_sf = static_cast<std::size_t>(m) * (N / 128U);
+        CHECK_HIP(
+            hipMemcpy(dY, hSide.data(), m_out * 4, hipMemcpyHostToDevice));
+        CHECK(rocm::HaloTqDense(w, dX, nullptr, nullptr, nullptr, m, false, sc,
+                                st, dY, nullptr, false, &q_fused),
+              "HaloTqDense (fused gate+quant) failed");
+        CHECK_HIP(hipStreamSynchronize(st));
+        std::vector<std::uint32_t> hQ1(m_qw);
+        std::vector<float> hS1(m_sf), hGateAfter(m_out);
+        CHECK_HIP(
+            hipMemcpy(hQ1.data(), dQFused, m_qw * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(
+            hipMemcpy(hS1.data(), dSFused, m_sf * 4, hipMemcpyDeviceToHost));
+        CHECK_HIP(
+            hipMemcpy(hGateAfter.data(), dY, m_out * 4, hipMemcpyDeviceToHost));
+        CHECK(std::memcmp(hQOne.data(), hQ1.data(), m_qw * 4) == 0,
+              "Fused gate+quant xq mismatch vs M=1");
+        CHECK(std::memcmp(hSOne.data(), hS1.data(), m_sf * 4) == 0,
+              "Fused gate+quant xs mismatch vs M=1");
+        CHECK(std::memcmp(hGateAfter.data(), hSide.data(), m_out * 4) == 0,
+              "Fused gate+quant unexpectedly modified gate_y");
+        if (!ref_splitk) {
+          CHECK(rocm::HaloTqDense(w, dX, nullptr, nullptr, nullptr, m, false,
+                                  sc, st, dY, nullptr),
+                "HaloTqDense (ref gate) failed");
+          CHECK(rocm::HaloTqQuantizeInput(dY, nullptr, m, N, q_ref, st),
+                "HaloTqQuantizeInput (ref gate) failed");
+          CHECK_HIP(hipStreamSynchronize(st));
+          std::vector<std::uint32_t> hQ0(m_qw);
+          std::vector<float> hS0(m_sf);
+          CHECK_HIP(
+              hipMemcpy(hQ0.data(), dQRef, m_qw * 4, hipMemcpyDeviceToHost));
+          CHECK_HIP(
+              hipMemcpy(hS0.data(), dSRef, m_sf * 4, hipMemcpyDeviceToHost));
+          CHECK(std::memcmp(hQ0.data(), hQ1.data(), m_qw * 4) == 0,
+                "Fused gate+quant xq mismatch vs unfused");
+          CHECK(std::memcmp(hS0.data(), hS1.data(), m_sf * 4) == 0,
+                "Fused gate+quant xs mismatch vs unfused");
+        }
+      }
+      CHECK_HIP(hipFree(dQRef));
+      CHECK_HIP(hipFree(dQFused));
+      CHECK_HIP(hipFree(dSRef));
+      CHECK_HIP(hipFree(dSFused));
+    }
     CHECK_HIP(hipFree(dX));
     CHECK_HIP(hipFree(dY));
     CHECK_HIP(hipFree(dSide));
@@ -454,34 +535,37 @@ void TestMoeCase(rocm::HaloTqScratch& sc, hipStream_t st, const char* label,
     CHECK(max_cpu_rel < 1e-2, "MoE GPU output diverged from independent CPU oracle!");
   }
 
-  // Verify batch n=4 grouped verify vs n=1 decode (including pre-poisoned invalid slots!).
-  if (M_pre >= 4) {
-    CHECK_HIP(hipMemcpy(dOutPre, hPoison.data(),
-                        static_cast<std::size_t>(4 * used) * K * 4,
-                        hipMemcpyHostToDevice));
-    CHECK(rocm::HaloTqMoeDecode(wg, wu, wd, dLat, dIds, dRw, 7.0F, 4, used, dFa,
-                                dFb, dOutPre, sc, st),
-          "HaloTqMoeDecode(n=4) failed");
+  // Verify batch n=2, 4, 8 grouped verify vs n=1 decode (including pre-poisoned
+  // invalid slots!).
+  for (const std::uint32_t vn : {2U, 4U, 8U}) {
+    if (M_pre < vn)
+      continue;
+    const std::size_t v_elems = static_cast<std::size_t>(vn * used) * K;
+    CHECK_HIP(
+        hipMemcpy(dOutPre, hPoison.data(), v_elems * 4, hipMemcpyHostToDevice));
+    CHECK(rocm::HaloTqMoeDecode(wg, wu, wd, dLat, dIds, dRw, 7.0F, vn, used,
+                                dFa, dFb, dOutPre, sc, st),
+          "HaloTqMoeDecode(verify) failed");
     CHECK_HIP(hipStreamSynchronize(st));
-    CHECK_HIP(hipMemcpy(yPre.data(), dOutPre,
-                        static_cast<std::size_t>(4 * used) * K * 4,
-                        hipMemcpyDeviceToHost));
+    CHECK_HIP(
+        hipMemcpy(yPre.data(), dOutPre, v_elems * 4, hipMemcpyDeviceToHost));
     // Exact, as for the dense kernels: a verify pass must not move the logits.
     std::size_t moe_bad = 0;
-    for (std::size_t i = 0; i < static_cast<std::size_t>(4 * used) * K; ++i) {
-      CHECK(std::isfinite(yPre[i]), "Non-finite value in MoE n=4 verify");
+    for (std::size_t i = 0; i < v_elems; ++i) {
+      CHECK(std::isfinite(yPre[i]), "Non-finite value in MoE verify");
       moe_bad += yDec[i] != yPre[i];
     }
     if (moe_bad != 0) {
-      std::fprintf(stderr, "  [FAIL %s] n=4 verify differs from n=1 in %zu outputs\n",
-                   label, moe_bad);
+      std::fprintf(stderr,
+                   "  [FAIL %s] n=%u verify differs from n=1 in %zu outputs\n",
+                   label, vn, moe_bad);
       std::exit(1);
     }
     if (inject_invalid_ids) {
       for (std::uint32_t bad_s : {1U, 3U}) {
         for (std::uint32_t c = 0; c < K; ++c) {
           CHECK(yPre[static_cast<std::size_t>(bad_s) * K + c] == 0.0F,
-                "Invalid expert slot in MoE Verify n=4 not zeroed");
+                "Invalid expert slot in MoE Verify not zeroed");
         }
       }
     }
