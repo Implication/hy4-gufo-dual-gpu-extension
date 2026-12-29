@@ -308,7 +308,8 @@ These are judgment calls made without the maintainer; revisit any of them.
     caught.
 18. **The confidence head sets the draft length.** `sigmoid(head(h'))` was
     trained to predict each slot's accept rate; the drafter stops once the
-    product over its slots falls under 0.45 (`HY4_DFLY_MIN_ACCEPT` overrides),
+    product over its slots falls under 0.60, or from three sessions on 0.75 for
+    the first slot and 0.85 after it (E122; `HY4_DFLY_MIN_ACCEPT` overrides),
     capped by `--dfly-draft-tokens` (default 7). On prose this avoids the long
     blocks that made fixed lengths slower than plain decoding.
 19. **Vision follows Transformers' HY V4 VL, with M-RoPE.** There is no

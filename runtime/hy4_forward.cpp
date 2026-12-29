@@ -925,6 +925,10 @@ std::vector<float>& Session::LastLogits() {
   return last_logits_;
 }
 
+bool Session::ScreenedHead() const {
+  return model_ && model_->head_.sketch != nullptr;
+}
+
 bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                            std::uint32_t mask_words, float temperature,
                            double u, std::int32_t* token, std::int32_t top_k,

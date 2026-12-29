@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "hy4_gumbel.h"
 #include "hy4_kernels.h"
 
 namespace {
@@ -276,15 +277,13 @@ __device__ __forceinline__ float ExactLogit(const uint16_t* __restrict__ w,
   return sum;
 }
 
-// Row i's Gumbel noise for a draw: -log(E) of an exponential E from 32 hashed
-// bits. log1p keeps small E, the likely winners, at full precision.
-__device__ __forceinline__ float Gumbel(uint64_t seed, uint32_t i) {
-  uint64_t h = seed + (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ull;
-  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
-  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
-  h ^= h >> 31;
-  const float v = ((float)(uint32_t)(h >> 32) + 0.5f) * 0x1p-32f;
-  return -logf(-log1pf(-fminf(v, 0.99999994f)));
+__global__ void AddGumbelKernel(float* __restrict__ logits, uint32_t head,
+                                const int32_t* __restrict__ ids, uint32_t n,
+                                float temperature, uint64_t seed) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    logits[i] +=
+        temperature * Hy4Gumbel(seed, i < head ? i : (uint32_t)ids[i - head]);
 }
 
 __device__ __forceinline__ bool Allowed(const uint32_t* mask, uint32_t i) {
@@ -324,7 +323,7 @@ __global__ void __launch_bounds__(kThreads)
       continue;
     float v = bounds[i];
     if (temperature > 0.0f)
-      v += temperature * Gumbel(seed, i);
+      v += temperature * Hy4Gumbel(seed, i);
     const Shard c{v, (int32_t)i};
     if (isfinite(v) && Better(c, mine))
       mine = c;
@@ -337,7 +336,7 @@ __global__ void __launch_bounds__(kThreads)
     out.score = ExactLogit(w, x + (uint64_t)t * kCols, row, part);
     out.row = isfinite(out.score) ? row : -1;
     if (temperature > 0.0f)
-      out.score += temperature * Gumbel(seed, row);
+      out.score += temperature * Hy4Gumbel(seed, row);
   }
   if (threadIdx.x == 0)
     s->nominee[t][blockIdx.x] = out;
@@ -372,7 +371,7 @@ __global__ void __launch_bounds__(kThreads)
       continue;
     float v = bounds[i];
     if (temperature > 0.0f)
-      v += temperature * Gumbel(seed, i);
+      v += temperature * Hy4Gumbel(seed, i);
     if (!(v < threshold))
       list[atomicAdd(&count, 1u)] = (uint16_t)k;
   }
@@ -385,7 +384,7 @@ __global__ void __launch_bounds__(kThreads)
     if (!isfinite(c.score))
       continue;
     if (temperature > 0.0f)
-      c.score += temperature * Gumbel(seed, row);
+      c.score += temperature * Hy4Gumbel(seed, row);
     if (Better(c, best))
       best = c;
   }
@@ -642,6 +641,17 @@ bool Fits(uint32_t rows) {
 }  // namespace
 
 extern "C" {
+
+int hy4_add_gumbel(float* logits, uint32_t head, const int32_t* ids,
+                   uint32_t later, float temperature, uint64_t seed,
+                   hipStream_t stream) {
+  const uint32_t n = head + later;
+  if (n == 0)
+    return 0;
+  AddGumbelKernel<<<(n + 255) / 256, 256, 0, stream>>>(logits, head, ids, n,
+                                                       temperature, seed);
+  return Status();
+}
 
 uint64_t hy4_head_sketch_bytes(uint32_t rows) {
   return (uint64_t)rows * 32 * kRecord * sizeof(uint32_t);

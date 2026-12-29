@@ -353,6 +353,8 @@ public:
       std::span<Session* const> sessions,
       std::span<const std::span<const std::int32_t>> tokens,
       std::string* error);
+  /// Whether DeviceSample draws plain samples with hy4_head_select's noise.
+  [[nodiscard]] bool ScreenedHead() const;
   /// Logits after token `row` of the last Verify, [n_vocab] on the host.
   [[nodiscard]] std::span<const float> PassLogits(std::uint32_t row) const;
   /// Keeps the first `tokens` (>= 1) tokens of the last Verify and forgets

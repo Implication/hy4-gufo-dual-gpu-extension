@@ -596,6 +596,12 @@ int hy4_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
 #define HY4_HEAD_SCREEN_TOKENS 16
 #define HY4_HEAD_SCREEN_MAX_ROWS 262144
 uint64_t hy4_head_sketch_bytes(uint32_t rows);
+/* logits[i] += temperature * the noise hy4_head_select gives the token of row i
+ * for `seed`: token i below `head`, ids[i - head] in the `later` rows after it.
+ * A drafter whose logits get the target's noise tends to pick its draw. */
+int hy4_add_gumbel(float* logits, uint32_t head, const int32_t* ids,
+                   uint32_t later, float temperature, uint64_t seed,
+                   hipStream_t stream);
 uint64_t hy4_head_screen_scratch_bytes(uint32_t rows);
 int hy4_head_sketch(const uint16_t* w, uint32_t rows, void* sketch,
                     hipStream_t stream);

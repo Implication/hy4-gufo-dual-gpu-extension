@@ -127,6 +127,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E119 | Shared prefill kernels that did not improve | rejected |
 | E120 | HaloTQ verify passes identical to one-token decoding | retained |
 | E121 | HaloTQ without a GGUF of the model | retained |
+| E122 | Drafting with the target's noise, stricter stopping | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2432,3 +2433,32 @@ A HaloTQ directory needed the `Q4_K_M` GGUF's 98 GiB first part, only for its se
 `tokenizer.json` and a 0.5 MB `engram_index.safetensors`; only the GGUF part with the Engram table is still needed
 (`9c69fc7`). Per-token KL is identical to the old loader's on 36,768 tokens, and so are four greedy replies, two of them with
 images. Retained.
+
+## E122: Drafting with the target's noise, stricter stopping (2026-12-29)
+
+A per-round trace of Hy4.1 with DFly2.1 at temperature 0.9 showed no idle time between rounds, about 6 ms per extra verify row,
+and a confidence head that is too sure of itself on prose: first drafts claimed 0.78 and were accepted 0.58 of the time. Changes:
+
+- **Shared noise.** `hy4_head_select` draws the largest logit + temperature x Gumbel noise, and the noise follows from the
+  request's seed. `hy4_add_gumbel` adds the same noise to the drafter's logits, so both tend to pick the same token.
+  Verification is unchanged. Only for plain sampling on a screened (BF16) head: `hy4_sample_row` (EXL3) draws differently.
+- **Stop limits** (first draft / later): 0.30 / 0.45 up to two sessions and 0.45 / 0.45 above, now 0.60 / 0.60 and 0.75 / 0.85.
+- **No cooldown** (E79) with a confidence head. `DFly2-B6` has none and keeps it.
+- **Fix:** when another session's pass had replaced a session's logits on the device, the host drew by inverse CDF instead of with
+  the noise: correct, but another token for the same seed. The host now makes the same draw. Requests with `top_k`, `top_p` or `min_p`
+  were not checked.
+
+| tok/s, before and after | HaloTQ 4.0 bpw | EXL3 4 bpw | `Q4_K_M` |
+| --- | --- | --- | --- |
+| agent session, decode | 51.1 → 54.1 | 49.7 → 50.5 | 44.7 → 46.9 |
+| prose, 1 user, decode | 33.4 → 35.4 | 33.2 → 34.1 | 28.0 → 30.1 |
+| prose, 2 users, prompts included | 42.9 → 46.7 | | |
+| prose, 4 users, prompts included | 56.8 → 63.1 | 52.5 → 57.7 | 48.6 → 53.5 |
+
+Every user writes a different text. HaloTQ prose has up to 256 tokens per reply, the others 160, so columns don't compare. One run
+each; paired 95% intervals for the agent session: +3.7 to +7.9%, +0.4 to +2.9% and +2.5 to +7.6%. At temperature 0 prose
+is level (38.1 → 38.4). `DFly2-B6` was not run.
+
+With the drawing fix on both sides, replies are the same, except three of 40 with four users on HaloTQ: that prompt was restored from a
+40-token checkpoint and its last 4 tokens read in a pass of their own, which rounds differently. Shared decode passes themselves
+are exact: no logit differs in eight mixes of up to 16 rows, nor over 60 rounds. Retained.

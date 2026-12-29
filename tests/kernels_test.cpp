@@ -2907,6 +2907,32 @@ void TestHeadScreen() {
     }
   }
 
+  // hy4_add_gumbel on the full logits, their last rows permuted as a drafter's
+  // table is, has its maximum at hy4_head_select's draw.
+  constexpr uint32_t kHead = 5000;
+  std::vector<int32_t> ids(rows - kHead);
+  std::iota(ids.begin(), ids.end(), static_cast<int32_t>(kHead));
+  std::shuffle(ids.begin(), ids.end(), rng);
+  int32_t* dids = Device(ids);
+  for (uint32_t t = 0; t < n; ++t) {
+    const uint64_t seed = 0x3fd1234500000000ull + t * 0x10001ull;
+    std::vector<float> l(y.begin() + t * rows, y.begin() + t * rows + kHead);
+    for (const int32_t id : ids)
+      l.push_back(y[t * rows + id]);
+    float* dl = Device(l);
+    Expect(hy4_add_gumbel(dl, kHead, dids, rows - kHead, 0.9f, seed, nullptr) ==
+                   0 &&
+               hy4_head_select(dw, rows, dx, t, 1, nullptr, 0.9f, seed, scratch,
+                               dout, nullptr) == 0,
+           "add gumbel status");
+    const auto noisy = Host(dl, rows);
+    const auto at = static_cast<uint32_t>(
+        std::max_element(noisy.begin(), noisy.end()) - noisy.begin());
+    Expect((at < kHead ? static_cast<int32_t>(at) : ids[at - kHead]) ==
+               Host(dout, 1)[0],
+           "add gumbel draws hy4_head_select's row");
+  }
+
   // One input of the batch, and its draws against softmax over four rows.
   const uint32_t t = 9, four[] = {12, 77, 4000, 8191};
   std::vector<uint32_t> few(rows / 32, 0);

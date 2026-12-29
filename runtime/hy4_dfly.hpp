@@ -57,6 +57,13 @@ public:
   /// Needs the session's taps (TapsReady). May draft nothing.
   [[nodiscard]] bool Draft(const Session& session, std::int32_t anchor, std::uint32_t count, float min_accept,
                            std::vector<std::int32_t>* drafts, std::string* error);
+  /// A request's temperature and the uniform its sampler will draw at each slot
+  /// (none: draft the best token), for hy4_add_gumbel.
+  struct Noise {
+    float temperature = 0;
+    std::vector<double> draws;
+  };
+
   /// Draft for up to kMaxSessions distinct sessions at once: their blocks
   /// share one pass through the drafter's layers and each slot's
   /// correction and LM head, and each session drafts what Draft gives it
@@ -68,13 +75,16 @@ public:
   /// subsequent slots use `min_accept` (negative uses `min_accept` for all).
   /// `forced`, if any, holds each session's known next tokens (a grammar's):
   /// they become its first drafts, and the slots after them follow from them.
+  /// `noise`, if any, holds what each session's target will draw with: drafts
+  /// then lean to the same draws. A wrong guess only costs acceptance.
   [[nodiscard]] bool DraftBatch(
       std::span<const Session* const> sessions,
       std::span<const std::int32_t> anchors,
       std::span<const std::uint32_t> counts, float min_accept,
       std::span<std::vector<std::int32_t>* const> drafts, std::string* error,
       std::uint32_t total_budget = 0, float min_accept_first = -1.0f,
-      std::span<const std::vector<std::int32_t>> forced = {});
+      std::span<const std::vector<std::int32_t>> forced = {},
+      std::span<const Noise> noise = {});
 
 private:
   struct LayerWeights;
@@ -118,6 +128,7 @@ private:
   // session has its own table, up to kMaxSessions of them.
   struct Table {
     void* rows = nullptr;           // [table_capacity_] head rows
+    std::int32_t* dev_ids = nullptr;  // `ids` on the device
     void* lc_rows = nullptr;        // DFly2.1: the same rows of lc_out_
     std::vector<std::int32_t> ids;  // token of each table row
     std::vector<std::uint8_t> in;   // [n_vocab]

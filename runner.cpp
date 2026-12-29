@@ -3,7 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
 #include "exl3/pack.hpp"
+#include "kernels/rocm/hy4_gumbel.h"
 #include "prompt_lookup.hpp"
 #include "runtime/hy4_dfly.hpp"
 #include "runtime/hy4_queued_draw.hpp"
@@ -51,15 +54,21 @@ constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::size_t kBatchTransferStreams = 16;
 // DFly2 drafts per step without --dfly-draft-tokens.
 constexpr std::int64_t kDefaultDraftTokens = 7;
-// See Hy4TextRunner::min_accept_ / min_accept_first_.
-constexpr float kDefaultMinAccept = 0.45f;
-// Slot-1 threshold at low concurrency (ns <= 2): once the 5-layer DFly2 trunk
-// pass is already paid, emitting the first draft down to ~0.30 recovers wasted
-// zero-draft rounds without over-drafting later slots.
-constexpr float kDefaultMinAcceptFirst = 0.30f;
-// Adaptive DFly2 cooldown: if a session's EWMA accepted tokens per DFly2 round
-// falls below break-even after warmup, skip DFly2 for a few steps before
-// probing again (HY4_DFLY_ADAPTIVE=0 disables).
+// Draft while the confidence head's chance that every draft so far is accepted
+// stays at least this. The head is too sure of itself on prose, and a verify
+// row costs every session of a shared pass its time, so wide ones stop sooner
+// (HY4_DFLY_MIN_ACCEPT and, for the first draft, HY4_DFLY_MIN_ACCEPT_FIRST
+// override).
+struct StopLimits {
+  float first, later;
+};
+constexpr StopLimits kStopFew{0.60f, 0.60f};  // one or two sessions
+constexpr StopLimits kStopMany{0.75f, 0.85f};
+// Adaptive DFly2 cooldown, for drafters without a confidence head: if a
+// session's EWMA accepted tokens per DFly2 round falls below break-even after
+// warmup, skip DFly2 for a few steps before probing again. With the limits
+// above, skipping costs more than it saves (HY4_DFLY_ADAPTIVE=0 or 1
+// overrides).
 constexpr float kAdaptiveMinAcceptEwma = 0.22f;
 constexpr std::uint32_t kAdaptiveWarmupRounds = 6;
 constexpr std::uint32_t kAdaptiveCooldownSteps = 4;
@@ -1013,6 +1022,42 @@ private:
 
   // DFly2's drafts for the plans that draft, in one drafter pass for all of
   // them, appended to their tokens.
+  static StopLimits StopLimitsFor(std::size_t sessions) {
+    static const auto env = [](const char* name) -> std::optional<float> {
+      const char* value = std::getenv(name);
+      return value ? std::optional(std::strtof(value, nullptr)) : std::nullopt;
+    };
+    static const auto all = env("HY4_DFLY_MIN_ACCEPT");
+    static const auto first = env("HY4_DFLY_MIN_ACCEPT_FIRST");
+    StopLimits stop = sessions <= 2 ? kStopFew : kStopMany;
+    if (all)
+      stop = {*all, *all};
+    if (first)
+      stop.first = *first;
+    return stop;
+  }
+
+  // Whether TryDeviceSample draws with hy4_head_select's noise.
+  static bool DrawsWithGumbel(const Session& session,
+                              const sampling::SamplerState& sampler) {
+    const auto& cfg = sampler.config();
+    return session.ScreenedHead() && cfg.temperature > 0.0f && !cfg.logprobs &&
+           cfg.top_k == 0 && cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
+           !cfg.penalties_enabled();
+  }
+
+  // The uniforms the plan's sampler will draw after its anchor, one per draft.
+  static Drafter::Noise TargetNoise(const DecodePlan& plan) {
+    if (!DrawsWithGumbel(plan.hy4->session(), plan.work))
+      return {};
+    Drafter::Noise noise{.temperature = plan.work.config().temperature,
+                         .draws = {}};
+    sampling::SamplerState next = plan.work;
+    for (std::uint32_t i = 0; i < plan.draft_count; ++i)
+      noise.draws.push_back(next.Uniform());
+    return noise;
+  }
+
   void DraftPlans(std::span<DecodePlan* const> plans,
                   std::uint32_t total_budget = 0) const {
     std::vector<const Session*> sessions;
@@ -1020,6 +1065,7 @@ private:
     std::vector<std::uint32_t> counts;
     std::vector<std::vector<std::int32_t>*> drafts;
     std::vector<std::vector<std::int32_t>> forced;
+    std::vector<Drafter::Noise> noise;
     for (DecodePlan* plan : plans) {
       if (plan->draft_count == 0)
         continue;
@@ -1027,15 +1073,16 @@ private:
       anchors.push_back(plan->tokens.front());
       counts.push_back(plan->draft_count);
       forced.push_back(plan->proposals);
+      noise.push_back(TargetNoise(*plan));
       drafts.push_back(&plan->proposals);
     }
     const auto t0 = std::chrono::steady_clock::now();
     if (!sessions.empty()) {
       std::string error;
-      const float first_thr =
-          sessions.size() <= 2 ? min_accept_first_ : min_accept_;
-      if (!drafter_->DraftBatch(sessions, anchors, counts, min_accept_, drafts,
-                                &error, total_budget, first_thr, forced))
+      const StopLimits stop = StopLimitsFor(sessions.size());
+      if (!drafter_->DraftBatch(sessions, anchors, counts, stop.later, drafts,
+                                &error, total_budget, stop.first, forced,
+                                noise))
         throw std::runtime_error("Hy4 draft failed: " + error);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -1249,12 +1296,32 @@ private:
     return view_match;
   }
 
+  // hy4_head_select on host logits; `mask` (nullable) admits tokens.
+  static std::optional<std::int32_t> GumbelDraw(std::span<const float> logits,
+                                                const std::uint32_t* mask,
+                                                float temperature,
+                                                std::uint64_t seed) {
+    std::optional<std::int32_t> best;
+    float best_score = 0.0f;
+    for (std::uint32_t i = 0; i < logits.size(); ++i) {
+      if (!std::isfinite(logits[i]) ||
+          (mask && ((mask[i >> 5] >> (i & 31)) & 1u) == 0))
+        continue;
+      const float score = logits[i] + temperature * Hy4Gumbel(seed, i);
+      if (!best || score > best_score) {
+        best = static_cast<std::int32_t>(i);
+        best_score = score;
+      }
+    }
+    return best;
+  }
+
   // Device-side sampling without downloading logits: handles deferred draws,
   // forced tokens, unmodified/grammar-compatible argmax, cached-mask greedy
   // and plain or grammar-constrained softmax draws. Returns false when host
   // logits are required (logprobs, filters, penalties, uncached grammar state
   // or degenerate softmax).
-  static bool TryDeviceSample(const Session& session,
+  static bool TryDeviceSample(Session& session,
                               std::optional<std::uint32_t> row,
                               sampling::SamplerState& sampler,
                               std::int32_t* out_token) {
@@ -1318,6 +1385,19 @@ private:
                                        cfg.min_p, cfg.min_keep);
     if (ok)
       return true;
+    if (DrawsWithGumbel(session, sampler)) {
+      // Another session's pass took the device rows: make hy4_head_select's
+      // draw from the host copy, so that a seed's reply does not depend on what
+      // else the server runs.
+      const std::span<const float> logits =
+          row ? session.PassLogits(*row)
+              : std::span<const float>(session.LastLogits());
+      if (const auto drawn = GumbelDraw(logits, words, cfg.temperature,
+                                        std::bit_cast<std::uint64_t>(u))) {
+        *out_token = *drawn;
+        return true;
+      }
+    }
     sampler.RestoreDrawState(saved);
     return false;
   }
@@ -1347,21 +1427,10 @@ private:
   // Earlier turns' images, prepared once (image_cache.hpp).
   mutable ImageCache image_cache_;
   std::uint32_t draft_tokens_{0};
-  // Draft while the confidence head's chance that every draft so far is
-  // accepted stays at least this (HY4_DFLY_MIN_ACCEPT overrides).
-  float min_accept_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT"), nullptr)
-          : kDefaultMinAccept};
-  float min_accept_first_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST"), nullptr)
-          : (std::getenv("HY4_DFLY_MIN_ACCEPT") ? min_accept_
-                                                : kDefaultMinAcceptFirst)};
   bool dfly_adaptive_{
       std::getenv("HY4_DFLY_ADAPTIVE")
           ? std::strtol(std::getenv("HY4_DFLY_ADAPTIVE"), nullptr, 10) != 0
-          : true};
+          : drafter_ && !drafter_->HasConfidenceHead()};
   std::size_t dfly_max_concurrency_{
       std::getenv("HY4_DFLY_MAX_CONCURRENCY")
           ? static_cast<std::size_t>(std::max<long>(
