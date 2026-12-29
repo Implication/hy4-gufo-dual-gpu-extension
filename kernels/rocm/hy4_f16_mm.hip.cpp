@@ -34,6 +34,7 @@
 namespace {
 
 typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
+typedef _Float16 half4_t __attribute__((ext_vector_type(4)));
 typedef _Float16 half8 __attribute__((ext_vector_type(8)));
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
@@ -685,6 +686,93 @@ struct KLoop {
       }
     }
   }
+
+  /* run() for a full tile of FP16 rows x_stride apart: neighbouring threads
+   * load neighbouring 16-byte chunks of one token's row (128 bytes a token)
+   * instead of one chunk each of tokens x_stride apart. Partial tiles and FP32
+   * rows keep run(): this loop costs them occupancy or spills. */
+  static __device__ __forceinline__ void run_coalesced(
+      _Float16* act, const uint8_t* wr, const X* x_group, uint64_t x_stride,
+      uint32_t t0, uint32_t k, int live, float8 (&acc)[kTiles]) {
+    static_assert(sizeof(X) == 2);
+    const int tid = threadIdx.x, lane = tid % 32, h = lane / 16;
+    constexpr int kElemsPerVec = 8;
+    constexpr int kThreadsPerTok = kStageK / kElemsPerVec;
+    constexpr int kTokPerPass = kBlockThreads / kThreadsPerTok;
+    static_assert(kTok % kTokPerPass == 0 && kTok / kTokPerPass == kVec);
+    const uint32_t sh = (uint32_t)tid % kThreadsPerTok;
+    const uint32_t st0 = (uint32_t)tid / kThreadsPerTok;
+    const X* xs[kVec];
+#pragma unroll
+    for (int p = 0; p < kVec; ++p)
+      xs[p] = x_group + (uint64_t)(t0 + st0 + p * kTokPerPass) * x_stride +
+              sh * kElemsPerVec;
+    u32x4 ring[kAhead][kVec];
+    const auto fetch = [&](u32x4(&slot)[kVec], uint32_t k0) {
+#pragma unroll
+      for (int p = 0; p < kVec; ++p)
+        slot[p] = *reinterpret_cast<const u32x4*>(xs[p] + k0);
+    };
+    int g = 0;
+    const auto store = [&](const u32x4(&slot)[kVec]) {
+      _Float16* base = act + (g & 1) * kTok * kPitch + sh * kElemsPerVec;
+#pragma unroll
+      for (int p = 0; p < kVec; ++p)
+        *reinterpret_cast<u32x4*>(base + (st0 + p * kTokPerPass) * kPitch) =
+            slot[p];
+    };
+
+    const uint32_t blocks = k / 256;
+    typename F::Lane next = F::load(wr, h);
+#pragma unroll
+    for (int a = 0; a < kAhead; ++a)
+      if (a * kStageK < k)
+        fetch(ring[a], a * kStageK);
+    for (uint32_t sb = 0; sb < blocks; ++sb) {
+      const typename F::Lane q = next;
+      if (sb + 1 < blocks)
+        next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h);
+#pragma unroll
+      for (int stage = 0; stage < 4; ++stage) {
+        const uint32_t k0 = sb * 256 + stage * kStageK;
+        store(ring[stage % kAhead]);
+        lds_barrier();
+        if (k0 + kAhead * kStageK < k)
+          fetch(ring[stage % kAhead], k0 + kAhead * kStageK);
+        const _Float16* cur = act + (g & 1) * kTok * kPitch;
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+          const int j = stage * 2 + jj;
+          const uint32_t affine = F::affine(q, j);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            uint32_t words[8];
+            F::decode8(q, j, e, affine, words);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+              words[4 + i] = other_half(words[i]);
+            const half16 b = __builtin_bit_cast(half16, words);
+            const int kk = jj * 32 + e * 16;
+            const auto frag = [&](int t) {
+              const uint4 own = *reinterpret_cast<const uint4*>(
+                  cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+              uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                v[4 + i] = other_half(v[i]);
+              return __builtin_bit_cast(half16, v);
+            };
+#pragma unroll
+            for (int t = 0; t < kTiles; ++t)
+              if (t < live)
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, frag(t),
+                                                                    acc[t]);
+          }
+        }
+        ++g;
+      }
+    }
+  }
 };
 
 /* ---- Dense: a workgroup takes 256 weight rows and 128 tokens. ---- */
@@ -741,16 +829,20 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
   const int live = (int)(rows16 < 8 ? rows16 : 8);
   const uint64_t x_stride = (uint64_t)groups * k;
   using L = KLoop<F, 8, X>;
-  const uint32_t st = tid % kTile, sh = tid / kTile;
-  const X* xs = kFull || t0 + st < n
-                    ? x + (t0 + st) * x_stride + (uint64_t)z * k + L::kPer * sh
-                    : nullptr;
 
   float8 acc[8];
 #pragma unroll
   for (int t = 0; t < 8; ++t)
     acc[t] = float8{};
-  L::run(act, wr, xs, k, live, acc);
+  if constexpr (kFull && sizeof(X) == 2) {
+    L::run_coalesced(act, wr, x + (uint64_t)z * k, x_stride, t0, k, live, acc);
+  } else {
+    const uint32_t st = tid % kTile, sh = tid / kTile;
+    const X* xs = kFull || t0 + st < n ? x + (t0 + st) * x_stride +
+                                             (uint64_t)z * k + L::kPer * sh
+                                       : nullptr;
+    L::run(act, wr, xs, k, live, acc);
+  }
 
   /* Accumulator element e of a lane is (row 2 e + lane / 16, token lane % 16).
    * Each 16-token tile goes through LDS, so that a token's 256 rows leave as
@@ -1279,7 +1371,304 @@ __global__ void __launch_bounds__(512)
   }
 }
 
+/* ---- Q8_0 grouped FP16-input dense + fused gate + HaloTQ WHT-128 quant ----
+ * Staging 2 Q8_0 blocks (64 K-values, 9 VGPRs) per stage instead of 8 (36
+ * VGPRs) keeps VGPRs at 187 (8 waves/SIMD, 0 spills) with inline Wave32
+ * WHT-128 INT8 quantization in the epilogue, eliminating the intermediate
+ * attv_half buffer and standalone Wht128QuantA8F16 launch before wo. */
+constexpr float kWhtInvSqrt128 = 0.08838834764831844f;
+
+struct Q8Stage {
+  uint2 qs[2][2];
+  uint32_t d;
+};
+
+__device__ __forceinline__ Q8Stage load_q8_stage(const uint8_t* b, int h) {
+  Q8Stage q;
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int part = 0; part < 2; ++part)
+      q.qs[j][part] =
+          *reinterpret_cast<const uint2*>(b + 34 * j + 2 + 16 * part + 8 * h);
+  q.d = *reinterpret_cast<const uint16_t*>(b) |
+        ((uint32_t)*reinterpret_cast<const uint16_t*>(b + 34) << 16);
+  return q;
+}
+
+__device__ __forceinline__ void decode8_q8_stage(const Q8Stage& q, int j,
+                                                 int part, uint32_t* out) {
+  const uint32_t d = (q.d >> (16 * j)) & 0xffffu;
+  const half2_t scale = __builtin_bit_cast(half2_t, d | (d << 16));
+  const half2_t magic = {static_cast<_Float16>(-1152.0f),
+                         static_cast<_Float16>(-1152.0f)};
+  const uint32_t b0 = q.qs[j][part].x ^ 0x80808080u;
+  const uint32_t b1 = q.qs[j][part].y ^ 0x80808080u;
+  uint32_t p[4];
+  magic8(b0, b1, p);
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    out[i] = __builtin_bit_cast(
+        uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale);
+}
+
+__device__ __forceinline__ void wht128_wave_quant(float v[4], uint32_t* out_q,
+                                                  float* out_scale) {
+  const int lane = threadIdx.x & 31;
+  {
+    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = a0 + a1;
+    v[1] = a0 - a1;
+    v[2] = a2 + a3;
+    v[3] = a2 - a3;
+  }
+  {
+    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = a0 + a2;
+    v[2] = a0 - a2;
+    v[1] = a1 + a3;
+    v[3] = a1 - a3;
+  }
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool neg = (lane & mask) != 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float partner = __shfl_xor(v[j], mask);
+      v[j] = neg ? (partner - v[j]) : (v[j] + partner);
+    }
+  }
+  float amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[j] *= kWhtInvSqrt128;
+    amax = __builtin_fmaxf(amax, __builtin_fabsf(v[j]));
+  }
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1)
+    amax = __builtin_fmaxf(amax, __shfl_xor(amax, mask));
+  const float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  uint32_t packed = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int qi = static_cast<int>(__builtin_rintf(v[j] * inv));
+    qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+    packed |= (static_cast<uint32_t>(qi) & 0xffu) << (j * 8);
+  }
+  out_q[lane] = packed;
+  if (lane == 0)
+    *out_scale = scale;
+}
+
+template<bool kFull, bool kGateF16>
+__global__ __launch_bounds__(kThreads) void dense_q8_gated_wht128_kernel(
+    const uint8_t* __restrict__ w, const _Float16* __restrict__ x,
+    uint32_t* __restrict__ out_q, float* __restrict__ out_s,
+    const void* __restrict__ gate, uint32_t n, uint32_t k, uint32_t groups,
+    uint32_t tile0) {
+  constexpr uint32_t kM = 256;
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTile * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint64_t row_bytes = (uint64_t)(k / 32) * 34;
+  const uint32_t z = blockIdx.x % groups;
+  const uint32_t tile = blockIdx.x / groups;
+  const uint32_t row = (uint32_t)(wave * 16 + lane % 16);
+  const uint8_t* wr = w + ((uint64_t)z * kM + row) * row_bytes;
+  const uint32_t t0 = (tile0 + tile) * kTile;
+  const uint32_t rows16 = (n - t0 + 15) / 16;
+  const int live = kFull ? 8 : (int)(rows16 < 8 ? rows16 : 8);
+  const uint64_t x_stride = (uint64_t)groups * k;
+
+  float8 acc[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t)
+    acc[t] = float8{};
+
+  const uint32_t num_stages = k / 64;
+  const uint32_t sh = (uint32_t)tid & 7u, st0 = (uint32_t)tid >> 3u;
+  const _Float16* xs0 =
+      (kFull || t0 + st0 < n)
+          ? (x + (uint64_t)(t0 + st0) * x_stride + (uint64_t)z * k + 8 * sh)
+          : nullptr;
+  const _Float16* xs1 = (kFull || t0 + st0 + 64 < n)
+                            ? (x + (uint64_t)(t0 + st0 + 64) * x_stride +
+                               (uint64_t)z * k + 8 * sh)
+                            : nullptr;
+  _Float16* as0_0 = act + st0 * kPitch + 8 * sh;
+  _Float16* as0_1 = act + (st0 + 64) * kPitch + 8 * sh;
+  _Float16* as1_0 = act + kTile * kPitch + st0 * kPitch + 8 * sh;
+  _Float16* as1_1 = act + kTile * kPitch + (st0 + 64) * kPitch + 8 * sh;
+
+  u32x4 ring[2][2];
+  const auto fetch_x = [&](u32x4(&slot)[2], uint32_t k0) {
+    slot[0] = (kFull || xs0) ? *reinterpret_cast<const u32x4*>(xs0 + k0)
+                             : u32x4{0, 0, 0, 0};
+    slot[1] = (kFull || xs1) ? *reinterpret_cast<const u32x4*>(xs1 + k0)
+                             : u32x4{0, 0, 0, 0};
+  };
+  Q8Stage next_q = load_q8_stage(wr, h);
+  fetch_x(ring[0], 0);
+  if (num_stages > 1)
+    fetch_x(ring[1], 64);
+
+  for (uint32_t s = 0; s < num_stages; ++s) {
+    const Q8Stage q = next_q;
+    if (s + 1 < num_stages)
+      next_q = load_q8_stage(wr + (uint64_t)(s + 1) * 68, h);
+    if (s & 1) {
+      *reinterpret_cast<u32x4*>(as1_0) = ring[1][0];
+      *reinterpret_cast<u32x4*>(as1_1) = ring[1][1];
+    } else {
+      *reinterpret_cast<u32x4*>(as0_0) = ring[0][0];
+      *reinterpret_cast<u32x4*>(as0_1) = ring[0][1];
+    }
+    lds_barrier();
+    if (s + 2 < num_stages)
+      fetch_x(ring[s & 1], (s + 2) * 64);
+    const _Float16* cur = act + (s & 1) * kTile * kPitch;
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        uint32_t words[8];
+        decode8_q8_stage(q, jj, e, words);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          words[4 + i] = other_half(words[i]);
+        const half16 b = __builtin_bit_cast(half16, words);
+        const int kk = jj * 32 + e * 16;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          if (!kFull && t >= live)
+            break;
+          const uint4 own = *reinterpret_cast<const uint4*>(
+              cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+          uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            v[4 + i] = other_half(v[i]);
+          acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+              b, __builtin_bit_cast(half16, v), acc[t]);
+        }
+      }
+    }
+  }
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kRows + 4;
+  const uint64_t out_stride = (uint64_t)groups * kM;
+  const uint64_t q_stride = out_stride >> 2;
+  const uint64_t s_stride = out_stride >> 7;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    if (!kFull && t >= live)
+      break;
+    const uint32_t token = t0 + t * 16 + (uint32_t)wave;
+    const bool valid_tok = kFull || token < n;
+    float4 gf0{}, gf1{};
+    half4_t gh0{}, gh1{};
+    if (valid_tok) {
+      const uint64_t at0 =
+          (uint64_t)token * out_stride + (uint64_t)z * kM + (uint32_t)lane * 4;
+      if constexpr (!kGateF16) {
+        gf0 = *reinterpret_cast<const float4*>(static_cast<const float*>(gate) +
+                                               at0);
+        gf1 = *reinterpret_cast<const float4*>(static_cast<const float*>(gate) +
+                                               at0 + 128);
+      } else {
+        gh0 = *reinterpret_cast<const half4_t*>(
+            static_cast<const _Float16*>(gate) + at0);
+        gh1 = *reinterpret_cast<const half4_t*>(
+            static_cast<const _Float16*>(gate) + at0 + 128);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    if (valid_tok) {
+      const float4 f0 = *reinterpret_cast<const float4*>(
+          stage + wave * kStagePitch + lane * 4);
+      const float4 f1 = *reinterpret_cast<const float4*>(
+          stage + wave * kStagePitch + 128 + lane * 4);
+      float v0[4] = {f0.x, f0.y, f0.z, f0.w};
+      float v1[4] = {f1.x, f1.y, f1.z, f1.w};
+      if constexpr (!kGateF16) {
+        v0[0] = (float)(_Float16)finite_or_zero(
+            v0[0] * (1.0f / (1.0f + __builtin_expf(-gf0.x))));
+        v0[1] = (float)(_Float16)finite_or_zero(
+            v0[1] * (1.0f / (1.0f + __builtin_expf(-gf0.y))));
+        v0[2] = (float)(_Float16)finite_or_zero(
+            v0[2] * (1.0f / (1.0f + __builtin_expf(-gf0.z))));
+        v0[3] = (float)(_Float16)finite_or_zero(
+            v0[3] * (1.0f / (1.0f + __builtin_expf(-gf0.w))));
+        v1[0] = (float)(_Float16)finite_or_zero(
+            v1[0] * (1.0f / (1.0f + __builtin_expf(-gf1.x))));
+        v1[1] = (float)(_Float16)finite_or_zero(
+            v1[1] * (1.0f / (1.0f + __builtin_expf(-gf1.y))));
+        v1[2] = (float)(_Float16)finite_or_zero(
+            v1[2] * (1.0f / (1.0f + __builtin_expf(-gf1.z))));
+        v1[3] = (float)(_Float16)finite_or_zero(
+            v1[3] * (1.0f / (1.0f + __builtin_expf(-gf1.w))));
+      } else {
+        v0[0] = (float)(_Float16)finite_or_zero(v0[0] * (float)gh0[0]);
+        v0[1] = (float)(_Float16)finite_or_zero(v0[1] * (float)gh0[1]);
+        v0[2] = (float)(_Float16)finite_or_zero(v0[2] * (float)gh0[2]);
+        v0[3] = (float)(_Float16)finite_or_zero(v0[3] * (float)gh0[3]);
+        v1[0] = (float)(_Float16)finite_or_zero(v1[0] * (float)gh1[0]);
+        v1[1] = (float)(_Float16)finite_or_zero(v1[1] * (float)gh1[1]);
+        v1[2] = (float)(_Float16)finite_or_zero(v1[2] * (float)gh1[2]);
+        v1[3] = (float)(_Float16)finite_or_zero(v1[3] * (float)gh1[3]);
+      }
+      wht128_wave_quant(
+          v0, out_q + (uint64_t)token * q_stride + ((uint64_t)(z * 2) << 5),
+          out_s + (uint64_t)token * s_stride + z * 2);
+      wht128_wave_quant(
+          v1, out_q + (uint64_t)token * q_stride + ((uint64_t)(z * 2 + 1) << 5),
+          out_s + (uint64_t)token * s_stride + z * 2 + 1);
+    }
+  }
+}
+
 }  // namespace
+
+int hy4_f16_dense_gated_wht128(int type, const void* w, const uint16_t* x,
+                               uint32_t* out_q, float* out_s, const void* gate,
+                               int gate_f16, uint32_t m, uint32_t n, uint32_t k,
+                               uint32_t groups, hipStream_t stream) {
+  if (type != HY4_TYPE_Q8_0 || m != 256 || k == 0 || k % 64 != 0 ||
+      groups == 0 || !w || !x || !out_q || !out_s || !gate)
+    return 1;
+  if (n == 0)
+    return 0;
+  const auto* wb = static_cast<const uint8_t*>(w);
+  const auto* xh = reinterpret_cast<const _Float16*>(x);
+  const uint32_t full = n / kTile;
+  const uint32_t rem = n % kTile;
+  if (full > 0) {
+    if (gate_f16)
+      dense_q8_gated_wht128_kernel<true, true>
+          <<<dim3(full * groups), kThreads, 0, stream>>>(wb, xh, out_q, out_s,
+                                                         gate, n, k, groups, 0);
+    else
+      dense_q8_gated_wht128_kernel<true, false>
+          <<<dim3(full * groups), kThreads, 0, stream>>>(wb, xh, out_q, out_s,
+                                                         gate, n, k, groups, 0);
+  }
+  if (rem > 0) {
+    if (gate_f16)
+      dense_q8_gated_wht128_kernel<false, true>
+          <<<dim3(groups), kThreads, 0, stream>>>(wb, xh, out_q, out_s, gate, n,
+                                                  k, groups, full);
+    else
+      dense_q8_gated_wht128_kernel<false, false>
+          <<<dim3(groups), kThreads, 0, stream>>>(wb, xh, out_q, out_s, gate, n,
+                                                  k, groups, full);
+  }
+  return hipGetLastError() == hipSuccess ? 0 : 1;
+}
 
 int hy4_f16_dense(int type, const void* w, const void* x, void* out, uint32_t m,
                   uint32_t n, uint32_t k, uint32_t groups, uint32_t io,

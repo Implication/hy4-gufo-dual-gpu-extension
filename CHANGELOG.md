@@ -23,6 +23,10 @@
 - **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
   HaloTQ at `top_k` 40 without a drafter (E115).
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
+- **HaloTQ prefill:** 8 to 10% faster at every prompt length, 1,074 tok/s at `pp2048` instead of 985. `Q4_K_M` gains 4 to 6% and
+  EXL3 1 to 2%. Some values round differently, so a greedy reply can differ from earlier builds; perplexity does not change (E129).
+- **HaloTQ after a prompt-cache restore:** a prompt whose last pass had 16 tokens or fewer could get slightly different logits than when
+  served cold. They are identical now (E129).
 - **Reading weights ahead:** a lighter kernel takes 1.3% less time per token on HaloTQ without a drafter, 1.5% on EXL3 and 0.6% on
   `Q4_K_M` (E124). Passes of up to eight tokens now read ahead too: with DFly2.1, HaloTQ decodes about 2% faster (E125).
 - **Images:** encode 1.6 to 1.9 times faster from 352×320 up (2048² in 1.2 s instead of 2.0 s), and slightly closer to the

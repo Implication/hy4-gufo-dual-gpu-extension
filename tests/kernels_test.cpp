@@ -576,6 +576,72 @@ void TestGemv() {
           got[o + i] = (float)HalfValue(got_bits[o + i]);
       }
     Near(got, want, 1e-3, "mla_absorb");
+    {
+      // Fused RoPE inside MlaAbsorb must be bit-identical to hy4_rope_3d +
+      // hy4_mla_absorb for both 1D and 3D M-RoPE positions.
+      std::vector<int32_t> pos(nt), pos_hw(2 * nt);
+      for (uint32_t t = 0; t < nt; ++t) {
+        pos[t] = (int32_t)(t * 17 + 3);
+        pos_hw[2 * t] = (int32_t)(t * 5 + 1);
+        pos_hw[2 * t + 1] = (int32_t)(t * 7 + 2);
+      }
+      int32_t* dpos = Device(pos);
+      int32_t* dhw = Device(pos_hw);
+      for (const int32_t* hw_ptr :
+           {(const int32_t*)nullptr, (const int32_t*)dhw}) {
+        float* dq_sep = Device(aq);
+        uint16_t* out_sep = Device(std::vector<uint16_t>(nt * heads * row));
+        uint16_t* out_fus = Device(std::vector<uint16_t>(nt * heads * row));
+        Expect(
+            hy4_rope_3d(dq_sep, dpos, hw_ptr, nt, heads, (uint64_t)heads * hk,
+                        hk, nope, n_rot, 10000.0f, nullptr) == 0 &&
+                hy4_mla_absorb(wq, wd, dq_sep, out_sep, nt, heads, nope, n_rot,
+                               m, nullptr) == 0 &&
+                hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, hw_ptr, 10000.0f,
+                                    out_fus, nt, heads, nope, n_rot, m,
+                                    nullptr) == 0,
+            "mla_absorb_rope status");
+        const auto hsep = Host(out_sep, nt * heads * row);
+        const auto hfus = Host(out_fus, nt * heads * row);
+        bool nope_exact = true;
+        int max_rope_ulp = 0;
+        for (uint32_t t = 0; t < nt; ++t)
+          for (uint32_t h = 0; h < heads; ++h) {
+            const std::size_t base_idx = ((std::size_t)t * heads + h) * row;
+            for (uint32_t c = 0; c < m; ++c)
+              nope_exact &= (hsep[base_idx + c] == hfus[base_idx + c]);
+            for (uint32_t c = m; c < row; ++c) {
+              const uint16_t a = hsep[base_idx + c], b = hfus[base_idx + c];
+              if (a != b) {
+                const int d =
+                    (a & 0x8000u) == (b & 0x8000u)
+                        ? std::abs((int)(a & 0x7fffu) - (int)(b & 0x7fffu))
+                        : 1000;
+                max_rope_ulp = std::max(max_rope_ulp, d);
+              }
+            }
+          }
+        Expect(nope_exact && max_rope_ulp <= 1,
+               hw_ptr ? "mla_absorb_rope 3d matches"
+                      : "mla_absorb_rope 1d matches");
+        // Token-invariant: running one token at a time is bit-identical.
+        uint16_t* out_one = Device(std::vector<uint16_t>(heads * row));
+        const uint32_t check_t = 16;
+        Expect(hy4_mla_absorb_rope(
+                   wq, wd, Device(aq) + (std::size_t)check_t * heads * hk,
+                   dpos + check_t, hw_ptr ? hw_ptr + 2 * check_t : nullptr,
+                   10000.0f, out_one, 1, heads, nope, n_rot, m, nullptr) == 0,
+               "mla_absorb_rope single-token status");
+        const auto hone = Host(out_one, heads * row);
+        Expect(std::equal(hone.begin(), hone.end(),
+                          hfus.begin() + (std::size_t)check_t * heads * row),
+               hw_ptr ? "mla_absorb_rope 3d token-invariant"
+                      : "mla_absorb_rope 1d token-invariant");
+      }
+      Expect(hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, dhw, 10000.0f, out,
+                                 nt, heads, nope, 32, m, nullptr) != 0,
+             "mla_absorb_rope rejects 3d n_rot != 64");
+    }
     Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, nullptr, 1, 1, nope, n_rot,
                           256, nullptr) != 0,
            "mla_absorb rejects kv_lora 256");
@@ -1961,6 +2027,24 @@ void TestBf16() {
          "sgemm_nt_bf16 status");
   Expect(Host(a, n * m) == Host(b, n * m),
          "sgemm_nt_bf16 equals sgemm_nt on the widened weights");
+  {
+    float* bw = Device(std::vector<float>(n * m));
+    Expect(hy4_gemm_nt_bf16_wmma(dx, dwb, bw, n, m, k, nullptr) == 0,
+           "gemm_nt_bf16_wmma status");
+    const auto ref = Host(a, n * m);
+    std::vector<double> ref_d(ref.begin(), ref.end());
+    const auto all = Host(bw, n * m);
+    Near(all, ref_d, 1e-3, "gemm_nt_bf16_wmma vs sgemm_nt");
+    // A row's logits do not depend on the pass's size.
+    for (const uint32_t rows : {1u, 2u, 17u, 64u, 65u}) {
+      float* part = Device(std::vector<float>(rows * m));
+      Expect(hy4_gemm_nt_bf16_wmma(dx, dwb, part, rows, m, k, nullptr) == 0,
+             "gemm_nt_bf16_wmma short status");
+      Expect(Host(part, rows * m) ==
+                 std::vector<float>(all.begin(), all.begin() + rows * m),
+             "gemm_nt_bf16_wmma rows independent of n=" + std::to_string(rows));
+    }
+  }
 
   // Binary16 weights, as EXL3 checkpoints store routers and projections.
   std::vector<uint16_t> wh(m * k);

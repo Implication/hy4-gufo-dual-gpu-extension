@@ -111,7 +111,7 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
       HY4_CHECK(hy4_gemv_float(w.type, w.data, x, y, m, k, n, stream));
       return true;
     case HY4_TYPE_BF16:
-      if (batched)
+      if (batched && n > 1)
         HY4_CHECK(hy4_sgemm_nt_bf16(
             x, static_cast<const std::uint16_t*>(w.data), y, n, m, k, stream));
       else
@@ -2024,18 +2024,16 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                            c.rms_eps, st));
     HY4_CHECK(hy4_rope_3d(s.kva, s.rope, hw, n, 1, dk, 0, c.kv_lora, c.n_rot,
                           base, st));
-    HY4_CHECK(hy4_rope_3d(s.q, s.rope, hw, n, heads,
-                          std::uint64_t{heads} * c.head_k, c.head_k, nope,
-                          c.n_rot, base, st));
   }
 
   // Absorb wk_b into the query: q_abs[h] = wk_b[h] (512 x 192) q_nope[h].
   if (l.wk_b.type != HY4_TYPE_Q8_0 || l.wv_b.type != HY4_TYPE_Q8_0) return Fail(error, "hy4: wk_b/wv_b must be Q8_0");
-  // Prefill passes hand MlaPrefill binary16 queries in qfull's storage.
+  // Prefill passes hand MlaPrefill binary16 queries in qfull's storage, fusing
+  // q_rope rotation directly into the tail copy.
   auto* qh = reinterpret_cast<std::uint16_t*>(s.qfull);
   if (batched) {
-    HY4_CHECK(hy4_mla_absorb(l.wk_b_q, l.wk_b_d, s.q, qh, n, heads, nope,
-                             c.n_rot, c.kv_lora, st));
+    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b_q, l.wk_b_d, s.q, s.rope, hw, base, qh,
+                                  n, heads, nope, c.n_rot, c.kv_lora, st));
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wk_b.data, s.q, s.qfull, c.kv_lora, nope, heads, n,
                                     std::uint64_t{heads} * c.head_k, c.head_k, std::uint64_t{heads} * dk, dk, st));
@@ -2053,29 +2051,57 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     // The gate first, so that wv_b's stores apply it and round the gated
     // values to binary16 once, which wo then reads.
     auto* att_half = reinterpret_cast<std::uint16_t*>(s.att);
-    if (!MatVec(l.attn_gate, s.cur, s.gate, heads * c.head_v, c.n_embd, n, ex,
-                error, cur_half))
-      return false;
     if (l.wo.type != HY4_TYPE_Q8_0 && l.wo.type != HY4_TYPE_Q4_K &&
         l.wo.type != HY4_TYPE_Q5_K && l.wo.type != HY4_TYPE_Q6_K &&
         l.wo.type != kTypeExl3 && l.wo.type != kTypeHaloTq)
       return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q5_K, Q6_K, EXL3 or HaloTQ");
-    auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
-    HY4_CHECK(hy4_f16_dense_gated(
-        l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
-        heads, HY4_F16_X_HALF | HY4_F16_OUT_HALF, s.gate, st));
-    if (first.calib_tap_) {
-      first.calib_tap_(first.calib_user_, static_cast<int>(il),
-                       CalibPoint::kWoInHalf, attv_half, nullptr, nullptr, n,
-                       heads * c.head_v, st);
+    const std::uint32_t wo_dim = heads * c.head_v;
+    // The binary16 gate rounds sigmoid(gate), so whether a layer takes it must
+    // not depend on n: a token's result is the same however its prompt is cut.
+    const bool fused_wv_b_wht =
+        l.wo.type == kTypeHaloTq && ex.halotq_scratch && !first.calib_tap_ &&
+        l.wv_b.type == HY4_TYPE_Q8_0 && c.head_v == 256 && c.kv_lora % 64 == 0;
+    const bool gate_sig_f16 =
+        fused_wv_b_wht && l.attn_gate.type == kTypeHaloTq &&
+        l.attn_gate.halotq.v == 1 && l.attn_gate.halotq.step_bits == 5;
+    if (gate_sig_f16) {
+      const float* gx_f32 = cur_half ? nullptr : s.cur;
+      const auto* gx_f16 = reinterpret_cast<const __half*>(cur_half);
+      if (!halotq::rocm::HaloTqDenseSigmoidF16(
+              l.attn_gate.halotq, gx_f32, gx_f16,
+              reinterpret_cast<__half*>(s.gate), n, *ex.halotq_scratch, st))
+        return Fail(error, "hy4: HaloTQ attn_gate sigmoid f16 failed");
+    } else if (!MatVec(l.attn_gate, s.cur, s.gate, wo_dim, c.n_embd, n, ex,
+                       error, cur_half)) {
+      return false;
     }
-    if (l.wo.type == kTypeExl3 || l.wo.type == kTypeHaloTq) {
-      if (!DenseF16(l.wo, attv_half, s.y, c.n_embd, heads * c.head_v, n,
-                    HY4_F16_X_HALF, ex, error))
-        return false;
+    if (fused_wv_b_wht) {
+      HY4_CHECK(hy4_f16_dense_gated_wht128(
+          l.wv_b.type, l.wv_b.data, att_half, ex.halotq_scratch->xq,
+          ex.halotq_scratch->xs, s.gate, gate_sig_f16 ? 1 : 0, c.head_v, n,
+          c.kv_lora, heads, st));
+      if (!halotq::rocm::HaloTqDense(l.wo.halotq, nullptr, nullptr, s.y,
+                                     nullptr, n, true, *ex.halotq_scratch, st,
+                                     nullptr, nullptr, /*input_ready=*/true))
+        return Fail(error, "hy4: HaloTQ DenseF16 wo failed");
     } else {
-      HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd, n,
-                              heads * c.head_v, 1, HY4_F16_X_HALF, st));
+      auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
+      HY4_CHECK(hy4_f16_dense_gated(
+          l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
+          heads, HY4_F16_X_HALF | HY4_F16_OUT_HALF, s.gate, st));
+      if (first.calib_tap_) {
+        first.calib_tap_(first.calib_user_, static_cast<int>(il),
+                         CalibPoint::kWoInHalf, attv_half, nullptr, nullptr, n,
+                         wo_dim, st);
+      }
+      if (l.wo.type == kTypeExl3 || l.wo.type == kTypeHaloTq) {
+        if (!DenseF16(l.wo, attv_half, s.y, c.n_embd, wo_dim, n, HY4_F16_X_HALF,
+                      ex, error))
+          return false;
+      } else {
+        HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd,
+                                n, wo_dim, 1, HY4_F16_X_HALF, st));
+      }
     }
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(
@@ -2429,9 +2455,16 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   }
 
   // Router on the full-width input; experts in the latent space.
-  if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
-              error))
+  // Prompt passes of every size take the matrix-core router, one token too: its
+  // logits differ from the exact kernel's in the last bits.
+  if (batched && l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
+    HY4_CHECK(hy4_gemm_nt_bf16_wmma(
+        s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
+        n, c.n_expert, c.n_embd, st));
+  } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
+                     error)) {
     return false;
+  }
   const bool read_ahead = !batched && n <= kReadAheadTokens;
   if (read_ahead)
     m.ReadAhead(kReadAheadLatent, l.routed_down);
@@ -2457,17 +2490,22 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hy4_f16_routed_plan_gpu(s.ids, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, st));
     auto* mid = reinterpret_cast<std::uint16_t*>(s.ffn_c);
+    const bool routed_up_f16 = f16_quant(l.routed_up, c.n_embd, c.n_latent);
+    bool halotq_summed_half = false;
     if (l.gate_exps.type == kTypeHaloTq || l.up_exps.type == kTypeHaloTq) {
       if (!ex.halotq_scratch || l.gate_exps.type != kTypeHaloTq ||
           l.up_exps.type != kTypeHaloTq || l.down_exps.type != kTypeHaloTq)
         return Fail(error,
                     "hy4: HaloTQ routed prefill requires HaloTQ gate/up/down");
+      __half* sum_f16 =
+          routed_up_f16 ? reinterpret_cast<__half*>(s.moe) : nullptr;
       if (!halotq::rocm::HaloTqMoePrefill(
               l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
               reinterpret_cast<const __half*>(latent), d_rows, d_bounds,
               d_tiles, max_tiles, s.route_w, c.swiglu_clamp[il], n, used,
-              s.ffn_a, s.ffn_c, s.ffn_a, *ex.halotq_scratch, st))
+              s.ffn_a, s.ffn_c, s.ffn_a, *ex.halotq_scratch, st, sum_f16))
         return Fail(error, "hy4: HaloTQ routed prefill failed");
+      halotq_summed_half = (sum_f16 != nullptr);
     } else if (l.gate_exps.type == kTypeExl3 || l.up_exps.type == kTypeExl3) {
       if (!ex.exl3_scratch || l.gate_exps.type != kTypeExl3 ||
           l.up_exps.type != kTypeExl3 || l.down_exps.type != kTypeExl3)
@@ -2515,9 +2553,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
                                s.ffn_a, c.n_latent, f, st));
     }
-    if (f16_quant(l.routed_up, c.n_embd, c.n_latent)) {
+    if (routed_up_f16) {
       auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
-      HY4_CHECK(hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
+      if (!halotq_summed_half)
+        HY4_CHECK(
+            hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
       if (calib_tap_) {
         calib_tap_(calib_user_, static_cast<int>(il), CalibPoint::kRoutedUpHalf,
                    moe_half, nullptr, nullptr, n, c.n_latent, st);

@@ -81,9 +81,22 @@ struct HaloTqScratch {
     float* ffn_a, float* ffn_b, float* out_slots, const HaloTqScratch& scratch,
     hipStream_t stream);
 
+/// Batched dense projection writing pre-sigmoided FP16 outputs
+/// `y_sig_f16[row, col] = half(sigmoid((W @ x)[row, col]))` for V=1 StepBits=5
+/// weights (used for batched attn_gate to halve DRAM traffic into wv_b).
+[[nodiscard]] bool HaloTqDenseSigmoidF16(const HaloTqWeights& w,
+                                         const float* x_f32,
+                                         const __half* x_f16, __half* y_sig_f16,
+                                         std::uint32_t rows,
+                                         const HaloTqScratch& scratch,
+                                         hipStream_t stream);
+
 /// Routed MoE batched prefill (n tokens, slots = n * used) using the GPU
 /// routed plan from `hy4_f16_routed_plan_gpu` (128-row tiles).
 /// Input `latent_f16` [n][gate.in], outputs `out_slots[slots][down.out]`.
+/// When `out_sum_f16` is non-null, `out_slots` is used as a half-precision
+/// intermediate `[slots][down.out]` (halving DRAM traffic) and summed per token
+/// directly into `out_sum_f16[n][down.out]` in deterministic slot order.
 [[nodiscard]] bool HaloTqMoePrefill(
     const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
     const HaloTqWeights& down_w, const __half* latent_f16,
@@ -91,7 +104,7 @@ struct HaloTqScratch {
     const std::int32_t* d_tiles, std::uint32_t max_tiles, const float* route_w,
     float limit, std::uint32_t n, std::uint32_t used, float* ffn_a,
     float* ffn_b, float* out_slots, const HaloTqScratch& scratch,
-    hipStream_t stream);
+    hipStream_t stream, __half* out_sum_f16 = nullptr);
 
 }  // namespace gufo::models::hy4_flash::halotq::rocm
 

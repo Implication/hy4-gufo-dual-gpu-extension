@@ -2654,3 +2654,52 @@ Through `gufo serve` on HaloTQ 4.0 bpw (160 tokens, seed 123, one run each):
 On EXL3 4.0 bpw after the change, AR decode runs at 24.46-24.51 tok/s across all four filtered configs (level with greedy
 24.40 and plain 24.49) and 26.66-26.93 tok/s with DFly2.1. All 11 `hy4flash.*` ctests pass, including exact host-reference
 checks for screened `top_p`, `min_p + top_p` and `hy4_sample_row_filtered`. Retained.
+
+## E129: HaloTQ prefill above 1,000 tok/s (2026-12-29)
+
+A trace of `pp2048` on Hy4.1 HaloTQ showed the dense projections decoding each weight tile for only 128 tokens, 3,060 launches
+of the indexer's paired projection, a scalar FP32 router, and intermediates written to memory in FP32. `gufo bench`, 3
+repetitions, each step on top of the one before:
+
+| step | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| base (`c5110a8`) | 347.0 | 721.9 | 868.1 | 987.0 |
+| `256×128` tiles for 5-bit dense projections from 256 tokens; gate and up in one expert kernel with SwiGLU in registers; query RoPE inside `MlaAbsorb`; one launch for all of the indexer's token groups | 348.8 | 738.1 | 897.8 | 1,012.1 |
+| router on the BF16 matrix cores in two passes (high and low half of each input); 2 fewer registers per tile kernel, so 8 waves fit | 369.1 | 754.5 | 919.1 | 1,040.3 |
+| prefetch of the second activation row in full `256×128` tiles | 369.0 | 756.0 | 918.6 | 1,051.3 |
+| `wv_b`, gate and HaloTQ quantization in one kernel, without the FP16 buffer between them; loads along each token's row in `wv_b` | 367.8 | 756.4 | 919.6 | 1,059.7 |
+| expert outputs summed from FP16 slots | 371.6 | 766.1 | 930.3 | 1,067.6 |
+| attention gate stored as FP16 `sigmoid(gate)` | 373.7 | 774.7 | 944.7 | 1,077.4 |
+
+Final build against the base, alternating (base, new, new, base), mean of two runs in tok/s:
+
+| | `pp16` | `pp32` | `pp64` | `pp256` | `pp512` | `pp2048` | `pp4096` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 141.3 | 223.9 | 347.4 | 719.5 | 865.5 | 984.5 | 954.5 |
+| new | 155.4 | 244.7 | 374.4 | 773.9 | 940.7 | 1,073.6 | 1,032.4 |
+| | +10.0% | +9.3% | +7.7% | +7.6% | +8.7% | +9.0% | +8.2% |
+
+The shared kernels help the other formats too (one run each): `Q4_K_M` 290.4 → 307.8 at `pp64`, 793.7 → 832.7 at `pp512` and
+980.4 → 1,019.4 at `pp2048`; EXL3 4.0 bpw 763.5 → 776.1 at `pp512` and 887 → 904 at `pp2048`. Decode does not change: 24.06 and
+24.08 tok/s on a 400-token prompt. (`gufo bench`'s `tg128` read 33.2 and 61.6, but on text that differs between the builds.)
+
+**Results must not depend on the pass's size.** The FP16 gate was first used from 256 tokens on only, as its `256×128` tile
+is slow for few tokens (`pp64` 340). `--chunkcheck 399` then went from identical to KL 0.0083 and 109 of 113 same top tokens.
+Now every tile shape can store the FP16 gate, so prompt passes of any size compute the same bits, and short ones gain as well.
+Two more cases of the kind were fixed: the router's exact kernel for one-token passes, and an older one, `wo` on the split-K verify
+kernel in passes of up to 16 tokens (0.60 on one logit at a one-token tail on the base). `--chunkcheck` at 100, 255, 399, 500 and 511
+of 512 tokens and `--passcheck` 2 and 8 report no difference.
+
+**Rounding.** The FP16 gate, FP16 slots and the two-pass router (about 1e-5 relative) round differently from the base, so greedy
+replies can differ from earlier builds. Perplexity over 24 chunks of 4,096 tokens, 12 of Gufo's documentation and 12 of its C++
+code, compared chunk by chunk:
+
+| | base | new | change, all | prose | code |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HaloTQ 4.0 bpw | 4.645 | 4.638 | -0.16% ± 0.18% | -0.31% ± 0.35% | -0.01% ± 0.06% |
+| `Q4_K_M` | 4.604 | 4.597 | -0.15% ± 0.09% | -0.33% ± 0.16% | +0.03% ± 0.04% |
+
+No loss on either. `Q4_K_M` takes only the router from this list and passes `--chunkcheck` at 399 and 511.
+
+Not taken: the loads along a token's row for partial tiles and FP32 inputs. They cost those kernels up to 245 spilled registers
+(`Q5_K`), which GGUF prefill would have paid. Retained.

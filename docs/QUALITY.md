@@ -170,7 +170,8 @@ a prompt gives identical logits however it is split into passes
 (`--chunkcheck` at tails of 800 down to 1 token, and since
 [E36](EXPERIMENTS.md#e36-prefill-attention-below-position-2048-independent-of-the-pass-2026-11-20)
 at splits below 2,048 in longer prompts), so a reply after a restore matches
-the same request served cold. Before E17 every split changed results
+the same request served cold. HaloTQ tails of up to 16 tokens did not match before
+[E129](EXPERIMENTS.md#e129-halotq-prefill-above-1000-toks-2026-12-29). Before E17 every split changed results
 from the first layer on (KL 0.006, 2% of greedy tokens flipped;
 [E6](EXPERIMENTS.md#e6-prefill-results-against-the-pass-split-2026-11-19)).
 

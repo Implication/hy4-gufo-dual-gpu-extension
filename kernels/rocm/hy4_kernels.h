@@ -216,6 +216,14 @@ int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
                    uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
                    uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
 
+/* Same as hy4_mla_absorb, fusing interleaved 3D M-RoPE on the n_rot tail of q
+ * into the binary16 copy (avoids a separate Rope pass over q). */
+int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
+                        const int32_t* pos, const int32_t* pos_hw, float base,
+                        uint16_t* out, uint32_t n, uint32_t heads,
+                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
+                        hipStream_t stream);
+
 /* Rotates consecutive pairs (rope type NORM) of the last n_rot values of
  * each of `heads` rows per token: row (t, h) starts at x + t * tok_stride +
  * h * head_stride + offset; pair i at position pos[t] turns by pos *
@@ -520,6 +528,12 @@ int hy4_sgemm_nt(const float* x, const float* w, float* y, uint32_t n,
  * equals hy4_sgemm_nt on the widened weights. */
 int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
                       uint32_t m, uint32_t k, hipStream_t stream);
+/* Fast 2-pass (hi+lo) BF16 WMMA projection of FP32 x [n][k] against BF16 w
+ * [m][k] (~16-bit mantissa precision, ~1e-5 relative error) for batched
+ * routers. k must be a multiple of 32. */
+int hy4_gemm_nt_bf16_wmma(const float* x, const uint16_t* w, float* y,
+                          uint32_t n, uint32_t m, uint32_t k,
+                          hipStream_t stream);
 /* hy4_sgemm_nt for binary16 w, which also widens exactly to FP32. */
 int hy4_sgemm_nt_f16(const float* x, const uint16_t* w, float* y, uint32_t n,
                      uint32_t m, uint32_t k, hipStream_t stream);
@@ -548,6 +562,15 @@ int hy4_f16_dense(int type, const void* w, const void* x, void* out, uint32_t m,
 int hy4_f16_dense_gated(int type, const void* w, const void* x, void* out,
                         uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
                         uint32_t io, const float* gate, hipStream_t stream);
+/* Q8_0 grouped FP16-input dense projection with fused sigmoid gate and HaloTQ
+ * WHT-128 INT8 quantization directly into (out_q, out_s), eliminating the
+ * intermediate FP16 buffer and standalone quantize pass. Requires type ==
+ * HY4_TYPE_Q8_0, m == 256, k % 64 == 0. When gate_f16 != 0, `gate` holds
+ * pre-sigmoided FP16 values instead of FP32 pre-activation logits. */
+int hy4_f16_dense_gated_wht128(int type, const void* w, const uint16_t* x,
+                               uint32_t* out_q, float* out_s, const void* gate,
+                               int gate_f16, uint32_t m, uint32_t n, uint32_t k,
+                               uint32_t groups, hipStream_t stream);
 /* out1 = W1 x and out2 = W2 x in one launch, the same results as two
  * hy4_f16_dense calls of one group: W1 [m1][k] and W2 [m2][k] of one type. */
 int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,

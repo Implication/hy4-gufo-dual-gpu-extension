@@ -675,6 +675,436 @@ void TestDenseRow16vs17Guard(rocm::HaloTqScratch& sc, hipStream_t st) {
   std::printf("  Dense rows=16 vs rows=17 gate_y/add guard OK\n");
 }
 
+void TestDense256x128SplitDecode(rocm::HaloTqScratch& sc, hipStream_t st) {
+  std::mt19937 rng(777);
+  // Test both SwizM=true (N=3072 <= 4096, M=768 -> 24*3=72>=64) and SwizM=false
+  // (N=8192 > 4096, M=256 and M=300 -> 64*1/2>=64) covering FullM and partial
+  // M.
+  struct Case {
+    std::uint32_t N, K, M;
+  };
+  for (const Case tc :
+       {Case{8192, 256, 256}, Case{8192, 256, 300}, Case{3072, 256, 768}}) {
+    const std::size_t words = halotq::ExpertCodeWords(1, 5, tc.N, tc.K);
+    std::vector<std::uint32_t> hCodes(words);
+    for (auto& u : hCodes)
+      u = rng();
+    std::vector<float> hScales(tc.N);
+    std::uniform_real_distribution<float> ud(0.001F, 0.02F);
+    for (auto& f : hScales)
+      f = ud(rng);
+    std::vector<std::int8_t> hWq(static_cast<std::size_t>(tc.N) * tc.K);
+    halotq::HostDecodeRunGroupInt8(hCodes.data(), tc.N, tc.K, 1, 5, hWq.data());
+
+    std::uint32_t* dCodes = nullptr;
+    float *dScales = nullptr, *dX = nullptr, *dY = nullptr;
+    CHECK_HIP(hipMalloc(&dCodes, words * 4));
+    CHECK_HIP(hipMalloc(&dScales, tc.N * 4));
+    CHECK_HIP(
+        hipMemcpy(dCodes, hCodes.data(), words * 4, hipMemcpyHostToDevice));
+    CHECK_HIP(
+        hipMemcpy(dScales, hScales.data(), tc.N * 4, hipMemcpyHostToDevice));
+    rocm::HaloTqWeights w{dCodes, dScales, tc.K, tc.N, 1, 1, 5};
+
+    std::vector<float> hX(static_cast<std::size_t>(tc.M) * tc.K);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    for (auto& f : hX)
+      f = nd(rng);
+    CHECK_HIP(hipMalloc(&dX, hX.size() * 4));
+    CHECK_HIP(hipMalloc(&dY, static_cast<std::size_t>(tc.M) * tc.N * 4));
+    CHECK_HIP(hipMemcpy(dX, hX.data(), hX.size() * 4, hipMemcpyHostToDevice));
+    CHECK(rocm::HaloTqDense(w, dX, nullptr, dY, nullptr, tc.M, true, sc, st),
+          "HaloTqDense 256x128 failed");
+    CHECK_HIP(hipStreamSynchronize(st));
+    std::vector<float> hY(static_cast<std::size_t>(tc.M) * tc.N);
+    CHECK_HIP(hipMemcpy(hY.data(), dY, hY.size() * 4, hipMemcpyDeviceToHost));
+
+    // Verify spot rows (first, middle, last) bit-exact against M=1 using the
+    // exact same quantized activations in scratch.
+    for (const std::uint32_t row : {0U, tc.M / 2U, tc.M - 1U}) {
+      rocm::HaloTqScratch row_sc{
+          sc.xq + static_cast<std::size_t>(row) * (tc.K / 4U), tc.K / 4U,
+          sc.xs + static_cast<std::size_t>(row) * (tc.K / 128U), tc.K / 128U};
+      CHECK(rocm::HaloTqDense(w, nullptr, nullptr, dY, nullptr, 1, false,
+                              row_sc, st, nullptr, nullptr,
+                              /*input_ready=*/true),
+            "HaloTqDense M=1 ref failed");
+      CHECK_HIP(hipStreamSynchronize(st));
+      std::vector<float> hRef(tc.N);
+      CHECK_HIP(hipMemcpy(hRef.data(), dY, tc.N * 4, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(hY.data() + static_cast<std::size_t>(row) * tc.N,
+                        hRef.data(), tc.N * 4) == 0,
+            "256x128 split-decode mismatch vs M=1");
+    }
+    CHECK_HIP(hipFree(dCodes));
+    CHECK_HIP(hipFree(dScales));
+    CHECK_HIP(hipFree(dX));
+    CHECK_HIP(hipFree(dY));
+  }
+  std::printf("  Dense 256x128 split-decode (FullM/partial, SwizM/SwizN) OK\n");
+}
+
+void TestWvBFusedWht128Quant(const rocm::HaloTqScratch& sc, hipStream_t st) {
+  std::mt19937 rng(20261229);
+  const std::uint32_t m = 256, k = 512, groups = 4;
+  const std::uint32_t flat = groups * m;
+  const std::size_t q8_blocks = std::size_t{groups} * m * (k / 32U);
+  std::vector<std::uint8_t> hw(q8_blocks * 34U);
+  std::uniform_int_distribution<int> qdist(-120, 120);
+  std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+  for (std::size_t b = 0; b < q8_blocks; ++b) {
+    const __half d = __float2half(0.01f + 0.02f * std::fabs(fdist(rng)));
+    std::uint16_t db = 0;
+    std::memcpy(&db, &d, 2);
+    hw[b * 34U + 0] = static_cast<std::uint8_t>(db & 0xffU);
+    hw[b * 34U + 1] = static_cast<std::uint8_t>(db >> 8);
+    for (int i = 0; i < 32; ++i)
+      hw[b * 34U + 2 + i] =
+          static_cast<std::uint8_t>(static_cast<std::int8_t>(qdist(rng)));
+  }
+  void* dw = nullptr;
+  CHECK_HIP(hipMalloc(&dw, hw.size()));
+  CHECK_HIP(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice));
+
+  for (std::uint32_t n : {64U, 128U, 155U}) {
+    std::vector<__half> hx(std::size_t{n} * groups * k);
+    for (auto& v : hx)
+      v = __float2half(fdist(rng));
+    std::vector<float> hg(std::size_t{n} * flat);
+    for (auto& v : hg)
+      v = fdist(rng) * 3.0f;
+    std::vector<__half> hg16(std::size_t{n} * flat);
+    for (std::size_t i = 0; i < hg.size(); ++i)
+      hg16[i] = __float2half(1.0f / (1.0f + std::exp(-hg[i])));
+
+    __half *dx = nullptr, *dattv = nullptr, *dg16 = nullptr;
+    float *dg = nullptr, *dxs_fus = nullptr;
+    std::uint32_t* dxq_fus = nullptr;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dattv, std::size_t{n} * flat * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dg, hg.size() * sizeof(float)));
+    CHECK_HIP(hipMalloc(&dg16, hg16.size() * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dxq_fus, std::size_t{n} * (flat / 4U) * 4U));
+    CHECK_HIP(hipMalloc(&dxs_fus, std::size_t{n} * (flat / 128U) * 4U));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * sizeof(__half),
+                        hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dg, hg.data(), hg.size() * sizeof(float),
+                        hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(dg16, hg16.data(), hg16.size() * sizeof(__half),
+                        hipMemcpyHostToDevice));
+
+    // Reference: hy4_f16_dense_gated -> attv_half -> HaloTqQuantizeInput
+    if (hy4_f16_dense_gated(HY4_TYPE_Q8_0, dw, dx, dattv, m, n, k, groups,
+                            HY4_F16_X_HALF | HY4_F16_OUT_HALF, dg, st) != 0) {
+      std::fprintf(stderr, "FAIL hy4_f16_dense_gated ref\n");
+      std::exit(1);
+    }
+    if (!rocm::HaloTqQuantizeInput(nullptr, dattv, n, flat, sc, st)) {
+      std::fprintf(stderr, "FAIL HaloTqQuantizeInput ref\n");
+      std::exit(1);
+    }
+    // Fused FP32 gate -> must be bit-identical!
+    if (hy4_f16_dense_gated_wht128(
+            HY4_TYPE_Q8_0, dw, reinterpret_cast<const std::uint16_t*>(dx),
+            dxq_fus, dxs_fus, dg, 0, m, n, k, groups, st) != 0) {
+      std::fprintf(stderr, "FAIL hy4_f16_dense_gated_wht128 f32\n");
+      std::exit(1);
+    }
+    CHECK_HIP(hipStreamSynchronize(st));
+    const std::size_t nq = std::size_t{n} * (flat / 4U);
+    const std::size_t ns = std::size_t{n} * (flat / 128U);
+    std::vector<std::uint32_t> q_ref(nq), q_fus(nq);
+    std::vector<float> s_ref(ns), s_fus(ns);
+    CHECK_HIP(hipMemcpy(q_ref.data(), sc.xq, nq * 4U, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(q_fus.data(), dxq_fus, nq * 4U, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(s_ref.data(), sc.xs, ns * 4U, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(s_fus.data(), dxs_fus, ns * 4U, hipMemcpyDeviceToHost));
+    if (q_ref != q_fus || s_ref != s_fus) {
+      std::fprintf(stderr,
+                   "FAIL TestWvBFusedWht128Quant f32 n=%u not bit-exact\n", n);
+      std::exit(1);
+    }
+    // Fused FP16 pre-sigmoided gate -> scales match within FP16 tol
+    if (hy4_f16_dense_gated_wht128(
+            HY4_TYPE_Q8_0, dw, reinterpret_cast<const std::uint16_t*>(dx),
+            dxq_fus, dxs_fus, dg16, 1, m, n, k, groups, st) != 0) {
+      std::fprintf(stderr, "FAIL hy4_f16_dense_gated_wht128 f16\n");
+      std::exit(1);
+    }
+    CHECK_HIP(hipStreamSynchronize(st));
+    CHECK_HIP(hipMemcpy(s_fus.data(), dxs_fus, ns * 4U, hipMemcpyDeviceToHost));
+    float max_rel = 0.0f;
+    for (std::size_t i = 0; i < ns; ++i)
+      max_rel = std::max(
+          max_rel, std::fabs(s_fus[i] - s_ref[i]) / std::max(1e-5f, s_ref[i]));
+    if (max_rel > 2e-3f) {
+      std::fprintf(stderr, "FAIL TestWvBFusedWht128Quant f16 n=%u max_rel=%g\n",
+                   n, max_rel);
+      std::exit(1);
+    }
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dattv));
+    CHECK_HIP(hipFree(dg));
+    CHECK_HIP(hipFree(dg16));
+    CHECK_HIP(hipFree(dxq_fus));
+    CHECK_HIP(hipFree(dxs_fus));
+  }
+  CHECK_HIP(hipFree(dw));
+  std::printf(
+      "PASS TestWvBFusedWht128Quant (n=64,128,155 f32 bit-exact + f16)\n");
+}
+
+struct DeviceWeights {
+  rocm::HaloTqWeights w;
+  std::uint32_t* codes;
+  float* scales;
+};
+
+// Random codes and scales for `experts` stacked [out][in] HaloTQ matrices.
+DeviceWeights MakeRandomWeights(int v, int step_bits, std::uint32_t out,
+                                std::uint32_t in, std::uint32_t experts,
+                                std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  const std::size_t ew = halotq::ExpertCodeWords(v, step_bits, out, in);
+  std::vector<std::uint32_t> hc(static_cast<std::size_t>(experts) * ew);
+  for (auto& u : hc)
+    u = rng();
+  std::vector<float> hs(static_cast<std::size_t>(experts) * out);
+  std::uniform_real_distribution<float> ud(0.002F, 0.015F);
+  for (auto& f : hs)
+    f = ud(rng);
+  DeviceWeights d{};
+  CHECK_HIP(hipMalloc(&d.codes, hc.size() * 4));
+  CHECK_HIP(hipMalloc(&d.scales, hs.size() * 4));
+  CHECK_HIP(
+      hipMemcpy(d.codes, hc.data(), hc.size() * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(
+      hipMemcpy(d.scales, hs.data(), hs.size() * 4, hipMemcpyHostToDevice));
+  d.w = rocm::HaloTqWeights{d.codes, d.scales, in, out, experts, v, step_bits};
+  return d;
+}
+
+void FreeWeights(DeviceWeights& d) {
+  CHECK_HIP(hipFree(d.codes));
+  CHECK_HIP(hipFree(d.scales));
+}
+
+void TestDenseSigmoidAndHalfSlotSum(const rocm::HaloTqScratch& sc,
+                                    hipStream_t st) {
+  // 1) HaloTqDenseSigmoidF16 vs HaloTqDense + CPU sigmoid + FP16 round
+  const std::uint32_t N = 256, K = 256;
+  auto dw = MakeRandomWeights(1, 5, N, K, 1, 90123);
+  for (std::uint32_t M : {64U, 256U, 300U}) {
+    std::mt19937 rng(777 + M);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::vector<__half> hx(std::size_t{M} * K);
+    for (auto& v : hx)
+      v = __float2half(ud(rng));
+    __half *dx = nullptr, *dy_sig = nullptr;
+    float* dy_ref = nullptr;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dy_sig, std::size_t{M} * N * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dy_ref, std::size_t{M} * N * sizeof(float)));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * sizeof(__half),
+                        hipMemcpyHostToDevice));
+    if (!rocm::HaloTqDense(dw.w, nullptr, dx, dy_ref, nullptr, M, true, sc,
+                           st) ||
+        !rocm::HaloTqDenseSigmoidF16(dw.w, nullptr, dx, dy_sig, M, sc, st)) {
+      std::fprintf(stderr, "FAIL TestDenseSigmoidF16 launch M=%u\n", M);
+      std::exit(1);
+    }
+    CHECK_HIP(hipStreamSynchronize(st));
+    std::vector<float> href(std::size_t{M} * N);
+    std::vector<__half> hsig(std::size_t{M} * N);
+    CHECK_HIP(
+        hipMemcpy(href.data(), dy_ref, href.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(
+        hipMemcpy(hsig.data(), dy_sig, hsig.size() * 2, hipMemcpyDeviceToHost));
+    float max_err = 0.0f;
+    for (std::size_t i = 0; i < href.size(); ++i) {
+      const float want = 1.0f / (1.0f + std::exp(-href[i]));
+      max_err = std::max(max_err, std::fabs(__half2float(hsig[i]) - want));
+    }
+    if (max_err > 1e-3f) {
+      std::fprintf(stderr, "FAIL TestDenseSigmoidF16 M=%u max_err=%g\n", M,
+                   max_err);
+      std::exit(1);
+    }
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dy_sig));
+    CHECK_HIP(hipFree(dy_ref));
+  }
+  FreeWeights(dw);
+
+  // The gate's bits must not depend on the pass's size, i.e. on which tile
+  // shape computed it: 64x128 (narrow matrix), 128x256 and 256x128 (partial
+  // and full tiles) against the 512-row pass.
+  for (const std::uint32_t out : {256U, 4096U, 16384U}) {
+    const std::uint32_t in = 384, rows_max = 512;
+    auto gw = MakeRandomWeights(1, 5, out, in, 1, 5150 + out);
+    std::mt19937 rng(31 + out);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    std::vector<__half> hx(std::size_t{rows_max} * in);
+    for (auto& v : hx)
+      v = __float2half(nd(rng));
+    __half *dx = nullptr, *dy = nullptr;
+    const std::size_t elems = std::size_t{rows_max} * out;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * sizeof(__half)));
+    CHECK_HIP(hipMalloc(&dy, elems * sizeof(__half)));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * sizeof(__half),
+                        hipMemcpyHostToDevice));
+    std::vector<__half> want(elems), got(elems);
+    for (const std::uint32_t rows :
+         {512U, 1U, 16U, 17U, 64U, 113U, 128U, 255U, 256U, 300U, 399U}) {
+      CHECK_HIP(hipMemset(dy, 0xff, elems * sizeof(__half)));
+      CHECK(rocm::HaloTqDenseSigmoidF16(gw.w, nullptr, dx, dy, rows, sc, st),
+            "HaloTqDenseSigmoidF16 launch failed");
+      CHECK_HIP(hipStreamSynchronize(st));
+      auto& to = rows == rows_max ? want : got;
+      CHECK_HIP(hipMemcpy(to.data(), dy, elems * sizeof(__half),
+                          hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(to.data(), want.data(),
+                        std::size_t{rows} * out * sizeof(__half)) == 0,
+            "sigmoid gate depends on the pass size");
+      for (std::size_t i = std::size_t{rows} * out; i < elems; ++i) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, &to[i], 2);
+        CHECK(bits == 0xffffU, "sigmoid gate wrote past its rows");
+      }
+    }
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dy));
+    FreeWeights(gw);
+  }
+
+  // Prompt passes of a narrow matrix (wo's shape, split-K when decoding) do not
+  // depend on the pass's size either.
+  {
+    const std::uint32_t out = 256, in = 1024, rows_max = 64;
+    auto ww = MakeRandomWeights(1, 5, out, in, 1, 6160);
+    std::mt19937 rng(61);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    std::vector<float> hx(std::size_t{rows_max} * in);
+    for (auto& v : hx)
+      v = nd(rng);
+    const std::size_t elems = std::size_t{rows_max} * out;
+    float *dx = nullptr, *dy = nullptr;
+    CHECK_HIP(hipMalloc(&dx, hx.size() * 4));
+    CHECK_HIP(hipMalloc(&dy, elems * 4));
+    CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+    std::vector<float> want(elems), got(elems);
+    for (const std::uint32_t rows : {64U, 1U, 8U, 16U, 17U}) {
+      CHECK(
+          rocm::HaloTqDense(ww.w, dx, nullptr, dy, nullptr, rows, true, sc, st),
+          "HaloTqDense short prompt pass failed");
+      CHECK_HIP(hipStreamSynchronize(st));
+      auto& to = rows == rows_max ? want : got;
+      CHECK_HIP(hipMemcpy(to.data(), dy, std::size_t{rows} * out * 4,
+                          hipMemcpyDeviceToHost));
+      CHECK(
+          std::memcmp(to.data(), want.data(), std::size_t{rows} * out * 4) == 0,
+          "dense prompt pass depends on its size");
+    }
+    CHECK_HIP(hipFree(dx));
+    CHECK_HIP(hipFree(dy));
+    FreeWeights(ww);
+  }
+
+  // 2) HaloTqMoePrefill half-slot sum vs FP32 slot sum
+  const std::uint32_t E = 8, F = 256, D = 256, topk = 4, M = 32;
+  const std::uint32_t slots = M * topk;
+  auto wg = MakeRandomWeights(2, 8, F, D, E, 1001);
+  auto wu = MakeRandomWeights(2, 8, F, D, E, 2002);
+  auto wd = MakeRandomWeights(2, 8, D, F, E, 3003);
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+  std::vector<__half> hx(std::size_t{M} * D);
+  for (auto& v : hx)
+    v = __float2half(ud(rng));
+  std::vector<std::int32_t> hids(slots);
+  std::vector<float> hrw(slots);
+  for (std::uint32_t t = 0; t < M; ++t) {
+    for (std::uint32_t k = 0; k < topk; ++k) {
+      hids[t * topk + k] =
+          (t == 5 && k == 2) ? -1 : static_cast<std::int32_t>((t + k) % E);
+      hrw[t * topk + k] = 0.25f;
+    }
+  }
+  const std::uint32_t max_tiles = hy4_f16_routed_max_tiles(slots, E);
+  std::vector<std::int32_t> hrows(slots), hbounds(E + 1), htiles(max_tiles, -1);
+  (void)hy4_f16_routed_plan(hids.data(), slots, E, hrows.data(), hbounds.data(),
+                            htiles.data());
+  __half *dx = nullptr, *dsum_f16 = nullptr;
+  std::int32_t *drows = nullptr, *dbounds = nullptr, *dtiles = nullptr;
+  float *drw = nullptr, *dffna = nullptr, *dffnb = nullptr, *dout_f32 = nullptr;
+  CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+  CHECK_HIP(hipMalloc(&drows, slots * 4));
+  CHECK_HIP(hipMalloc(&dbounds, (E + 1) * 4));
+  CHECK_HIP(hipMalloc(&dtiles, max_tiles * 4));
+  CHECK_HIP(hipMalloc(&drw, slots * 4));
+  CHECK_HIP(hipMalloc(&dffna, std::size_t{slots} * F * 4));
+  CHECK_HIP(hipMalloc(&dffnb, std::size_t{slots} * F * 4));
+  CHECK_HIP(hipMalloc(&dout_f32, std::size_t{slots} * D * 4));
+  CHECK_HIP(hipMalloc(&dsum_f16, std::size_t{M} * D * 2));
+  CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(drows, hrows.data(), slots * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(
+      hipMemcpy(dbounds, hbounds.data(), (E + 1) * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(
+      hipMemcpy(dtiles, htiles.data(), max_tiles * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(drw, hrw.data(), slots * 4, hipMemcpyHostToDevice));
+  if (!rocm::HaloTqMoePrefill(wg.w, wu.w, wd.w, dx, drows, dbounds, dtiles,
+                              max_tiles, drw, 0.0f, M, topk, dffna, dffnb,
+                              dout_f32, sc, st, nullptr) ||
+      !rocm::HaloTqMoePrefill(wg.w, wu.w, wd.w, dx, drows, dbounds, dtiles,
+                              max_tiles, drw, 0.0f, M, topk, dffna, dffnb,
+                              dffna, sc, st, dsum_f16)) {
+    std::fprintf(stderr, "FAIL TestHalfSlotSum launch\n");
+    std::exit(1);
+  }
+  CHECK_HIP(hipStreamSynchronize(st));
+  std::vector<float> hslots(std::size_t{slots} * D);
+  std::vector<__half> hsum(std::size_t{M} * D);
+  CHECK_HIP(hipMemcpy(hslots.data(), dout_f32, hslots.size() * 4,
+                      hipMemcpyDeviceToHost));
+  CHECK_HIP(
+      hipMemcpy(hsum.data(), dsum_f16, hsum.size() * 2, hipMemcpyDeviceToHost));
+  float max_rel = 0.0f;
+  for (std::uint32_t t = 0; t < M; ++t) {
+    float row_max = 1e-4f;
+    for (std::uint32_t c = 0; c < D; ++c) {
+      float ref = 0.0f;
+      for (std::uint32_t s = 0; s < topk; ++s)
+        ref += hslots[(t * topk + s) * D + c];
+      row_max = std::max(row_max, std::fabs(ref));
+    }
+    for (std::uint32_t c = 0; c < D; ++c) {
+      float ref = 0.0f;
+      for (std::uint32_t s = 0; s < topk; ++s)
+        ref += hslots[(t * topk + s) * D + c];
+      max_rel = std::max(
+          max_rel, std::fabs(__half2float(hsum[t * D + c]) - ref) / row_max);
+    }
+  }
+  if (max_rel > 2e-3f) {
+    std::fprintf(stderr, "FAIL TestHalfSlotSum max_rel=%g\n", max_rel);
+    std::exit(1);
+  }
+  CHECK_HIP(hipFree(dx));
+  CHECK_HIP(hipFree(drows));
+  CHECK_HIP(hipFree(dbounds));
+  CHECK_HIP(hipFree(dtiles));
+  CHECK_HIP(hipFree(drw));
+  CHECK_HIP(hipFree(dffna));
+  CHECK_HIP(hipFree(dffnb));
+  CHECK_HIP(hipFree(dout_f32));
+  CHECK_HIP(hipFree(dsum_f16));
+  FreeWeights(wg);
+  FreeWeights(wu);
+  FreeWeights(wd);
+  std::printf("PASS TestDenseSigmoidAndHalfSlotSum (max_rel=%.2e)\n", max_rel);
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +1131,9 @@ int main() {
   TestDenseMode(1, 5, sc, st, 256, 1024);   // Split-K GEMV/Verify + 128x64 Prefill (wo shape)
   TestDenseMode(1, 5, sc, st, 8192, 256);   // Standard GEMV/Verify + 128x256 Prefill (qb shape)
   TestDenseRow16vs17Guard(sc, st);
+  TestDense256x128SplitDecode(sc, st);
+  TestWvBFusedWht128Quant(sc, st);
+  TestDenseSigmoidAndHalfSlotSum(sc, st);
   TestRouterAllNaNSafety(st);
 
   // 1) Small MoE with independent CPU reference + invalid expert IDs (-1, E)
