@@ -2655,6 +2655,26 @@ On EXL3 4.0 bpw after the change, AR decode runs at 24.46-24.51 tok/s across all
 24.40 and plain 24.49) and 26.66-26.93 tok/s with DFly2.1. All 11 `hy4flash.*` ctests pass, including exact host-reference
 checks for screened `top_p`, `min_p + top_p` and `hy4_sample_row_filtered`. Retained.
 
+**Follow-up (2026-12-29).** The table above is at `t=0.7`; at `t=1` more draws go to the host. `GumbelFilteredDraw` sorted the
+whole vocabulary there (7.2 ms), which made large `top_k` slower than before E128. It now orders only the rows the filters reach
+(0.7 ms at `top_k=300`), with the same draw in 8,100 randomized cases. HaloTQ without a drafter, 120 tokens, one run each in tok/s
+(the last column also has E129, whose prefill rounding changes the replies):
+
+| `t=1` | before E128 | E128 | follow-up |
+| --- | ---: | ---: | ---: |
+| plain | 26.2 | 26.1 | 26.1 |
+| `top_p=0.9` | 24.2 | 24.9 | 25.7 |
+| `top_p=0.95` | 24.2 | 24.7 | 25.7 |
+| `top_p=0.99` | 24.2 | 24.2 | 25.5 |
+| `top_k=256` | 22.9 | 20.4 | 22.7 |
+| `top_k=300` | 24.2 | 20.7 | 23.9 |
+
+`top_k=1` no longer gives the drafter noise, as the target's pick is not random: 50 draft rounds instead of 55 for 200 tokens of
+code, 121 instead of 118 for prose, as with greedy.
+
+Requests with `logprobs` or penalties still draw with Gufo's host sampler. Since E128 a filtered request with a fixed seed
+therefore gets another reply when `logprobs` is on; both are draws from the same distribution. Plain sampling already did this.
+
 ## E129: HaloTQ prefill above 1,000 tok/s (2026-12-29)
 
 A trace of `pp2048` on Hy4.1 HaloTQ showed the dense projections decoding each weight tile for only 128 tokens, 3,060 launches

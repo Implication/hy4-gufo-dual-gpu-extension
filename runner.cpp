@@ -1045,7 +1045,9 @@ private:
 
   // The uniforms the plan's sampler will draw after its anchor, one per draft.
   static Drafter::Noise TargetNoise(const DecodePlan& plan) {
-    if (!DrawsWithGumbel(plan.work))
+    // top_k 1 takes the best token whatever the noise.
+    if (!DrawsWithGumbel(plan.work) ||
+        !plan.work.config().uses_random_sampling())
       return {};
     Drafter::Noise noise{.temperature = plan.work.config().temperature,
                          .draws = {}};
@@ -1330,15 +1332,31 @@ private:
     }
     if (cand.empty())
       return std::nullopt;
-    std::sort(cand.begin(), cand.end(), [](const Entry& a, const Entry& b) {
-      return a.score != b.score ? a.score > b.score : a.id < b.id;
-    });
+    // Orders the best `n` candidates, at least doubling the ordered prefix: the
+    // filters keep few of the vocabulary's rows, and sorting it all takes
+    // milliseconds.
+    std::size_t sorted = 0;
+    const auto order = [&](std::size_t n) {
+      if (n <= sorted)
+        return;
+      const auto better = [](const Entry& a, const Entry& b) {
+        return a.score != b.score ? a.score > b.score : a.id < b.id;
+      };
+      n = std::min(cand.size(), std::max({n, 2 * sorted, std::size_t{64}}));
+      const auto first = cand.begin() + static_cast<std::ptrdiff_t>(sorted);
+      const auto last = cand.begin() + static_cast<std::ptrdiff_t>(n);
+      if (last != cand.end())
+        std::nth_element(first, last, cand.end(), better);
+      std::sort(first, last, better);
+      sorted = n;
+    };
     const std::size_t min_k =
         min_keep > 1 ? static_cast<std::size_t>(min_keep) : 1u;
     std::size_t keep = cand.size();
     const std::size_t floor_k = std::min(min_k, keep);
     if (top_k > 0)
       keep = std::min(keep, std::max(static_cast<std::size_t>(top_k), floor_k));
+    order(top_k > 0 ? keep : 1);
     const double mx = static_cast<double>(cand[0].score);
     const double inv_t = 1.0 / static_cast<double>(temperature);
     if (top_p < 1.0f && keep > 1) {
@@ -1351,6 +1369,7 @@ private:
       double cum = 0.0;
       std::size_t tp_keep = 0;
       while (tp_keep < keep) {
+        order(tp_keep + 1);
         cum +=
             std::exp((static_cast<double>(cand[tp_keep].score) - mx) * inv_t);
         ++tp_keep;
@@ -1363,11 +1382,15 @@ private:
       const double thr = static_cast<double>(temperature) *
                          std::log(static_cast<double>(min_p));
       std::size_t mp_keep = 0;
-      while (mp_keep < keep &&
-             static_cast<double>(cand[mp_keep].score) - mx >= thr)
+      while (mp_keep < keep) {
+        order(mp_keep + 1);
+        if (static_cast<double>(cand[mp_keep].score) - mx < thr)
+          break;
         ++mp_keep;
+      }
       keep = std::max(mp_keep, std::min(min_k, keep));
     }
+    order(keep);
     std::optional<std::int32_t> best;
     float best_score = 0.0f;
     for (std::size_t i = 0; i < keep; ++i) {
