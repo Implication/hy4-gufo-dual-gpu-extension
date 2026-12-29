@@ -27,8 +27,10 @@
 - **Sampling with `top_p` and other filters:** `top_p` alone or with `min_p` usually avoids the full LM head now: 5 to 6% faster on
   HaloTQ without a drafter. The drafter shares the sampling noise with filters too: 5 to 9% faster with DFly2.1 at temperature
   0.7. EXL3 filters on the GPU (E128).
-- **Seeds with filters:** a request with `top_k`, `top_p` or `min_p` and a fixed seed gives another reply than in 0.6.0, and another
-  one again with `logprobs` on. The odds don't change (E128).
+- **Seeds with filters:** a request with `top_k`, `top_p` or `min_p` and a fixed seed gives another reply than in 0.6.0. The odds
+  don't change (E128).
+- **Logprobs:** asking for them no longer changes the reply of a sampled request with a fixed seed (E128).
+- **Counting tokens:** `/v1/messages/count_tokens` sizes prompts with images that exceed the context instead of refusing them.
 - **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
 - **HaloTQ prefill:** 8 to 10% faster at every prompt length, 1,074 tok/s at `pp2048` instead of 985. `Q4_K_M` gains 4 to 6% and
   EXL3 1 to 2%. Some values round differently, so a greedy reply can differ from earlier builds; perplexity does not change (E129).

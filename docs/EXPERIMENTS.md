@@ -2638,7 +2638,7 @@ Changes:
   `hy4_sample_row_filtered` (`top_k`, `top_p`, `min_p` + Gumbel-max) for EXL3.
 - **Shared Gumbel-max noise for filtered draws.** `FilterFinishKernel`, `hy4_sample_row_filtered` and host fallback
   `GumbelFilteredDraw` draw `argmax (logit + T * Hy4Gumbel(seed, id))` over the exact filtered set, enabling DFly2.1
-  shared noise for all `temperature > 0` requests without `logprobs` or penalties. Seeds give other replies than before.
+  shared noise for all `temperature > 0` requests without penalties. Seeds give other replies than before.
 
 Through `gufo serve` on HaloTQ 4.0 bpw (160 tokens, seed 123, one run each):
 
@@ -2672,8 +2672,9 @@ whole vocabulary there (7.2 ms), which made large `top_k` slower than before E12
 `top_k=1` no longer gives the drafter noise, as the target's pick is not random: 50 draft rounds instead of 55 for 200 tokens of
 code, 121 instead of 118 for prose, as with greedy.
 
-Requests with `logprobs` or penalties still draw with Gufo's host sampler. Since E128 a filtered request with a fixed seed
-therefore gets another reply when `logprobs` is on; both are draws from the same distribution. Plain sampling already did this.
+Requests with `logprobs` drew with Gufo's host sampler, so a sampled request with a fixed seed got another reply when `logprobs`
+was on, which Gufo's `logprobs` suite rejects. They now draw as without `logprobs` and read the probabilities from the host
+logits afterwards; the suite passes. Penalties still draw on the host.
 
 ## E129: HaloTQ prefill above 1,000 tok/s (2026-12-29)
 

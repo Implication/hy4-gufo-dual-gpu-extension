@@ -490,7 +490,7 @@ public:
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
     if (HasImages(request))
-      return RunnerTokens(PrepareImages(request)->tokens);
+      return RunnerTokens(PrepareImages(request, max_context_)->tokens);
     std::vector<ContentSpan> spans;
     const std::string rendered = RenderChat(request, nullptr, &spans);
     auto tokens = RunnerTokens(tokenizer_->EncodeWithSpecials(rendered, spans));
@@ -512,7 +512,7 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(const ChatRequest& request) const override {
     if (HasImages(request)) {
-      auto prompt = PrepareImages(request);
+      auto prompt = PrepareImages(request, max_context_);
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
       prepared.shared_prefix_tokens = prompt->shared_prefix_tokens;
@@ -541,8 +541,10 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
+    // Without a context limit: clients size prompts that don't fit yet.
     if (HasImages(request))
-      return PrepareImages(request)->tokens.size();
+      return PrepareImages(request, std::numeric_limits<std::uint32_t>::max())
+          ->tokens.size();
     return TextModelRunner::CountPromptTokens(request);
   }
 
@@ -874,13 +876,12 @@ private:
                                [](const auto& m) { return !m.images.empty(); });
   }
   [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
-      const ChatRequest& request) const {
+      const ChatRequest& request, std::uint32_t max_context) const {
     if (!vision_)
       throw std::invalid_argument(
           "image input requires the Hy4 Flash --mmproj BF16 sidecar");
-    return std::make_shared<const ImagePrompt>(
-        PrepareImagePrompt(*tokenizer_, request, vision_->Identity(),
-                           max_context_, &image_cache_));
+    return std::make_shared<const ImagePrompt>(PrepareImagePrompt(
+        *tokenizer_, request, vision_->Identity(), max_context, &image_cache_));
   }
 
   // A decode step between choosing its tokens and evaluating them: the
@@ -1040,7 +1041,7 @@ private:
   // Whether TryDeviceSample draws with hy4_head_select's Gumbel-max noise.
   static bool DrawsWithGumbel(const sampling::SamplerState& sampler) {
     const auto& cfg = sampler.config();
-    return cfg.temperature > 0.0f && !cfg.logprobs && !cfg.penalties_enabled();
+    return cfg.temperature > 0.0f && !cfg.penalties_enabled();
   }
 
   // The uniforms the plan's sampler will draw after its anchor, one per draft.
@@ -1121,13 +1122,11 @@ private:
     for (std::uint32_t i = 0; i < proposals.size(); ++i) {
       std::int32_t token = 0;
       std::optional<sampling::TokenLogprobs> logprobs;
-      if (!TryDeviceSample(session, i, work, &token)) {
-        const auto logits = session.PassLogits(i);
-        token = static_cast<std::int32_t>(work.Sample(logits));
+      if (!TryDeviceSample(session, i, work, &token))
+        token = static_cast<std::int32_t>(work.Sample(session.PassLogits(i)));
+      if (const auto count = sampler.config().logprobs)
         logprobs = sampling::CollectLogprobs(
-            logits, static_cast<TextRunnerToken>(token),
-            sampler.config().logprobs);
-      }
+            session.PassLogits(i), static_cast<TextRunnerToken>(token), count);
       if (token != proposals[i]) {
         work.DeferSample(static_cast<sampling::TokenId>(token));
         break;
@@ -1409,15 +1408,14 @@ private:
   // Device-side sampling without downloading logits: handles deferred draws,
   // forced tokens, unmodified/grammar-compatible argmax, cached-mask greedy
   // and plain or filtered (top_k, top_p, min_p) Gumbel-max draws. Returns false
-  // when host logits are required (logprobs, penalties, uncached grammar state
-  // or degenerate softmax).
+  // when host logits are required (penalties, uncached grammar state or
+  // degenerate softmax). Logprobs don't change the draw: callers read them from
+  // the host logits afterwards.
   static bool TryDeviceSample(Session& session,
                               std::optional<std::uint32_t> row,
                               sampling::SamplerState& sampler,
                               std::int32_t* out_token) {
     const auto& cfg = sampler.config();
-    if (cfg.logprobs)
-      return false;
     switch (TakeQueuedDraw(sampler, out_token)) {
       case QueuedDraw::kToken:
         return true;
@@ -1494,14 +1492,17 @@ private:
   TextDecodeSelection Select(Hy4TextRunnerState& hy4, sampling::SamplerState& sampler) const {
     std::int32_t token = 0;
     std::optional<sampling::TokenLogprobs> logprobs;
-    if (!TryDeviceSample(hy4.session(), std::nullopt, sampler, &token)) {
+    const auto logprob_count = sampler.config().logprobs;
+    const bool drawn =
+        TryDeviceSample(hy4.session(), std::nullopt, sampler, &token);
+    if (!drawn || logprob_count) {
       const auto& logits = hy4.session().LastLogits();
       if (logits.size() != model_->config().n_vocab)
         throw std::runtime_error("Hy4 token selection has no logits");
-      token = static_cast<std::int32_t>(sampler.Sample(logits));
-      logprobs =
-          sampling::CollectLogprobs(logits, static_cast<TextRunnerToken>(token),
-                                    sampler.config().logprobs);
+      if (!drawn)
+        token = static_cast<std::int32_t>(sampler.Sample(logits));
+      logprobs = sampling::CollectLogprobs(
+          logits, static_cast<TextRunnerToken>(token), logprob_count);
     }
     const bool stop = hy4.stop_at_eos() && IsStopToken(token);
     return {.stop = stop,
