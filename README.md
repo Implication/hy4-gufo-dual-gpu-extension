@@ -46,7 +46,14 @@ installed modules survive restarts.
 | EXL3 4.0bpw | [Xylolabs/Hy4.1-flash-EXL3-4.0bpw](https://huggingface.co/Xylolabs/Hy4.1-flash-EXL3-4.0bpw) | 74.9 GiB | 107 GiB |
 | GGUF `Q4_K_M` | [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | 90.9 GiB | 157 GiB |
 
-HaloTQ is a weight format made for Strix Halo.
+HaloTQ is a weight format made for Strix Halo, and the fastest of the three. In
+tok/s after 4,096 tokens of context ([all results](docs/hy4.1-flash/BENCHMARKS.md)):
+
+| Format | Prefill | Decode | With DFly2.1, prose | With DFly2.1, copying text |
+| --- | ---: | ---: | ---: | ---: |
+| HaloTQ 4.0bpw | 926 | 25.2 | 34.5 | 111.4 |
+| EXL3 4.0bpw | 804 | 23.8 | 32.4 | 95.4 |
+| `Q4_K_M` | 889 | 20.6 | 28.7 | 91.2 |
 
 Each download includes the Engram table (31 to 59 GiB), which stays on disk and
 is read while serving, so keep the model on a fast SSD.
