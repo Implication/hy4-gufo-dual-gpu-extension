@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-30)
 
-- **HaloTQ:** a new weight format made for Strix Halo. `gufo serve llm` loads a HaloTQ directory with its Engram GGUF,
+- **HaloTQ:** a new [weight format](https://github.com/franzmoca/HaloTQ) made for Strix Halo. `gufo serve llm` loads a HaloTQ directory with its Engram GGUF,
   tested on Hy4.1 Flash with chat, reasoning, images, the prompt cache and DFly2.1. The 4.0 bpw build takes 75.4 GiB and
   decodes at 25.5 tok/s without a drafter, against 20.8 for `Q4_K_M` (E105 to E110, E116).
 - **HaloTQ loading:** settings come from `config.json` and a 0.5 MB `engram_index.safetensors`, so no GGUF of the model is

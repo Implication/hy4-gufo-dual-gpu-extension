@@ -25,7 +25,7 @@ Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
 ```sh
 gufo extension install hy4flash        # the newest release in Gufo's registry
-gufo extension install https://github.com/franzmoca/hy4-gufo-extension@v0.6.0 --yes
+gufo extension install https://github.com/franzmoca/hy4-gufo-extension@v0.7.0 --yes
 ```
 
 This builds the extension against the Gufo you run, which must offer extension
@@ -42,12 +42,16 @@ installed modules survive restarts.
 
 | Format | Repository | In memory | Download |
 | --- | --- | ---: | ---: |
-| HaloTQ 4.0bpw (needs extension 0.7.0) | [Tsuru93/Hy4.1-flash-HaloTQ-v4](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) | 75.4 GiB | 137 GiB, with drafter and vision |
+| [HaloTQ](https://github.com/franzmoca/HaloTQ) 4.0bpw (needs extension 0.7.0) | [Tsuru93/Hy4.1-flash-HaloTQ-v4](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) | 75.4 GiB | 137 GiB, with drafter and vision |
 | EXL3 4.0bpw | [Xylolabs/Hy4.1-flash-EXL3-4.0bpw](https://huggingface.co/Xylolabs/Hy4.1-flash-EXL3-4.0bpw) | 74.9 GiB | 107 GiB |
 | GGUF `Q4_K_M` | [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | 90.9 GiB | 157 GiB |
 
-HaloTQ is a weight format made for Strix Halo, and the fastest of the three. In
-tok/s after 4,096 tokens of context ([all results](docs/hy4.1-flash/BENCHMARKS.md)):
+[HaloTQ](https://github.com/franzmoca/HaloTQ) is a weight format made for Strix
+Halo, and the fastest of the three. It is closer to the original model than
+`Q4_K_M` and about level with EXL3
+([quality comparison](https://github.com/franzmoca/HaloTQ/blob/main/benchmarks/hy4.1-flash.md)).
+In tok/s after 4,096 tokens of context
+([all results](docs/hy4.1-flash/BENCHMARKS.md)):
 
 | Format | Prefill | Decode | With DFly2.1, prose | With DFly2.1, copying text |
 | --- | ---: | ---: | ---: | ---: |

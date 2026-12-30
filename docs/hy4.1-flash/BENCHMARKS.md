@@ -5,6 +5,8 @@ Strix Halo `gfx1151`, 128 GB unified memory. Measured through `gufo serve llm`
 with Gufo's `model-bench`: greedy, thinking off, one timed run per cell after
 a warm-up. The settings are in [bench.json](artifacts/bench.json) and the full
 results in [benchmarks.json](benchmarks.json). There is no llama.cpp reference.
+Quality is compared in the
+[HaloTQ repository](https://github.com/franzmoca/HaloTQ/blob/main/benchmarks/hy4.1-flash.md).
 
 All rates are tokens per second.
 
