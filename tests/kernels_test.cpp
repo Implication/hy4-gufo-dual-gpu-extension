@@ -576,6 +576,72 @@ void TestGemv() {
           got[o + i] = (float)HalfValue(got_bits[o + i]);
       }
     Near(got, want, 1e-3, "mla_absorb");
+    {
+      // Fused RoPE inside MlaAbsorb must be bit-identical to hy4_rope_3d +
+      // hy4_mla_absorb for both 1D and 3D M-RoPE positions.
+      std::vector<int32_t> pos(nt), pos_hw(2 * nt);
+      for (uint32_t t = 0; t < nt; ++t) {
+        pos[t] = (int32_t)(t * 17 + 3);
+        pos_hw[2 * t] = (int32_t)(t * 5 + 1);
+        pos_hw[2 * t + 1] = (int32_t)(t * 7 + 2);
+      }
+      int32_t* dpos = Device(pos);
+      int32_t* dhw = Device(pos_hw);
+      for (const int32_t* hw_ptr :
+           {(const int32_t*)nullptr, (const int32_t*)dhw}) {
+        float* dq_sep = Device(aq);
+        uint16_t* out_sep = Device(std::vector<uint16_t>(nt * heads * row));
+        uint16_t* out_fus = Device(std::vector<uint16_t>(nt * heads * row));
+        Expect(
+            hy4_rope_3d(dq_sep, dpos, hw_ptr, nt, heads, (uint64_t)heads * hk,
+                        hk, nope, n_rot, 10000.0f, nullptr) == 0 &&
+                hy4_mla_absorb(wq, wd, dq_sep, out_sep, nt, heads, nope, n_rot,
+                               m, nullptr) == 0 &&
+                hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, hw_ptr, 10000.0f,
+                                    out_fus, nt, heads, nope, n_rot, m,
+                                    nullptr) == 0,
+            "mla_absorb_rope status");
+        const auto hsep = Host(out_sep, nt * heads * row);
+        const auto hfus = Host(out_fus, nt * heads * row);
+        bool nope_exact = true;
+        int max_rope_ulp = 0;
+        for (uint32_t t = 0; t < nt; ++t)
+          for (uint32_t h = 0; h < heads; ++h) {
+            const std::size_t base_idx = ((std::size_t)t * heads + h) * row;
+            for (uint32_t c = 0; c < m; ++c)
+              nope_exact &= (hsep[base_idx + c] == hfus[base_idx + c]);
+            for (uint32_t c = m; c < row; ++c) {
+              const uint16_t a = hsep[base_idx + c], b = hfus[base_idx + c];
+              if (a != b) {
+                const int d =
+                    (a & 0x8000u) == (b & 0x8000u)
+                        ? std::abs((int)(a & 0x7fffu) - (int)(b & 0x7fffu))
+                        : 1000;
+                max_rope_ulp = std::max(max_rope_ulp, d);
+              }
+            }
+          }
+        Expect(nope_exact && max_rope_ulp <= 1,
+               hw_ptr ? "mla_absorb_rope 3d matches"
+                      : "mla_absorb_rope 1d matches");
+        // Token-invariant: running one token at a time is bit-identical.
+        uint16_t* out_one = Device(std::vector<uint16_t>(heads * row));
+        const uint32_t check_t = 16;
+        Expect(hy4_mla_absorb_rope(
+                   wq, wd, Device(aq) + (std::size_t)check_t * heads * hk,
+                   dpos + check_t, hw_ptr ? hw_ptr + 2 * check_t : nullptr,
+                   10000.0f, out_one, 1, heads, nope, n_rot, m, nullptr) == 0,
+               "mla_absorb_rope single-token status");
+        const auto hone = Host(out_one, heads * row);
+        Expect(std::equal(hone.begin(), hone.end(),
+                          hfus.begin() + (std::size_t)check_t * heads * row),
+               hw_ptr ? "mla_absorb_rope 3d token-invariant"
+                      : "mla_absorb_rope 1d token-invariant");
+      }
+      Expect(hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, dhw, 10000.0f, out,
+                                 nt, heads, nope, 32, m, nullptr) != 0,
+             "mla_absorb_rope rejects 3d n_rot != 64");
+    }
     Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, nullptr, 1, 1, nope, n_rot,
                           256, nullptr) != 0,
            "mla_absorb rejects kv_lora 256");
@@ -1452,6 +1518,38 @@ void TestRoute() {
                      [&](int32_t x, int32_t y) { return tied[x] > tied[y]; });
     order.resize(kk);
     Expect(Host(ids, kk) == order, "route ties pick the lowest index");
+    // Batched warp fast path (n >= 128, ragged tail n = 130) must be
+    // bit-identical to single-row Route() on both tied and random rows.
+    const uint32_t nb = 130;
+    auto batch_logits = Random(nb * ne, -4, 4);
+    std::copy(tied.begin(), tied.end(), batch_logits.begin());
+    std::copy(tied.begin(), tied.end(),
+              batch_logits.begin() + (nb - 1) * (std::size_t)ne);
+    const auto b_bias = Random(ne, -0.2f, 0.2f);
+    float* db_logits = Device(batch_logits);
+    float* db_bias = Device(b_bias);
+    int32_t* b_ids = Device(std::vector<int32_t>(nb * kk));
+    float* b_w = Device(std::vector<float>(nb * kk));
+    Expect(hy4_route(db_logits, db_bias, b_ids, b_w, nb, ne, kk, 1, 2.5f,
+                     nullptr) == 0,
+           "route warp batch status");
+    const auto got_ids = Host(b_ids, nb * kk);
+    const auto got_w = Host(b_w, nb * kk);
+    for (uint32_t row : {0u, 7u, 64u, nb - 1}) {
+      int32_t* r_ids = Device(std::vector<int32_t>(kk));
+      float* r_w = Device(std::vector<float>(kk));
+      Expect(hy4_route(db_logits + (std::size_t)row * ne, db_bias, r_ids, r_w,
+                       1, ne, kk, 1, 2.5f, nullptr) == 0,
+             "route single ref status");
+      const auto ref_ids = Host(r_ids, kk);
+      const auto ref_w = Host(r_w, kk);
+      Expect(std::equal(ref_ids.begin(), ref_ids.end(),
+                        got_ids.begin() + (std::size_t)row * kk),
+             "route warp ids bit-identical");
+      Expect(std::equal(ref_w.begin(), ref_w.end(),
+                        got_w.begin() + (std::size_t)row * kk),
+             "route warp weights bit-identical");
+    }
   }
   Expect(hy4_route(nullptr, nullptr, nullptr, nullptr, 1, 8, 9, 1, 1.0f,
                    nullptr) != 0,
@@ -1929,6 +2027,24 @@ void TestBf16() {
          "sgemm_nt_bf16 status");
   Expect(Host(a, n * m) == Host(b, n * m),
          "sgemm_nt_bf16 equals sgemm_nt on the widened weights");
+  {
+    float* bw = Device(std::vector<float>(n * m));
+    Expect(hy4_gemm_nt_bf16_wmma(dx, dwb, bw, n, m, k, nullptr) == 0,
+           "gemm_nt_bf16_wmma status");
+    const auto ref = Host(a, n * m);
+    std::vector<double> ref_d(ref.begin(), ref.end());
+    const auto all = Host(bw, n * m);
+    Near(all, ref_d, 1e-3, "gemm_nt_bf16_wmma vs sgemm_nt");
+    // A row's logits do not depend on the pass's size.
+    for (const uint32_t rows : {1u, 2u, 17u, 64u, 65u}) {
+      float* part = Device(std::vector<float>(rows * m));
+      Expect(hy4_gemm_nt_bf16_wmma(dx, dwb, part, rows, m, k, nullptr) == 0,
+             "gemm_nt_bf16_wmma short status");
+      Expect(Host(part, rows * m) ==
+                 std::vector<float>(all.begin(), all.begin() + rows * m),
+             "gemm_nt_bf16_wmma rows independent of n=" + std::to_string(rows));
+    }
+  }
 
   // Binary16 weights, as EXL3 checkpoints store routers and projections.
   std::vector<uint16_t> wh(m * k);
@@ -2682,6 +2798,16 @@ void TestQuantizeQ4K() {
   Expect(rms_err(deq_grid, grid_ref) < 1e-3, "quantize_q4_k grid round-trip");
 }
 
+// Row i's noise of a draw, as the head screen's kernels compute it.
+double HeadGumbel(uint64_t seed, uint32_t i) {
+  uint64_t h = seed + (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+  h ^= h >> 31;
+  const double v = (static_cast<double>(h >> 32) + 0.5) * 0x1p-32;
+  return -std::log(-std::log1p(-v));
+}
+
 void TestSampleAndArgmaxBatch() {
   const uint32_t rows = 5, dim = 4099;
   std::vector<float> x(rows * dim);
@@ -2738,69 +2864,69 @@ void TestSampleAndArgmaxBatch() {
 
   hy4_sample_result res{};
   // Masked greedy (temperature == 0).
-  Expect(hy4_sample_row(dx, dim, dmask, 0.0f, 0.0, scratch, &res, nullptr) == 0,
+  Expect(hy4_sample_row(dx, dim, dmask, 0.0f, 0, scratch, &res, nullptr) == 0,
          "sample_row masked greedy status");
   Expect(res.degenerate == 0 && res.token == 1001 && res.argmax == 100,
          "sample_row masked greedy winner and raw argmax");
 
-  // Masked softmax: verify cumulative distribution against FP64 host reference.
+  // Draws: the largest logit + temperature * noise, masked and not.
   const float temp = 0.8f;
-  const double mx = 4.0;
-  double wts[4], total = 0.0;
-  for (int k = 0; k < 4; ++k) {
-    wts[k] = std::exp((static_cast<double>(x[allowed[k]]) - mx) / temp);
-    total += wts[k];
-  }
-  double cdf = 0.0;
-  for (int k = 0; k < 4; ++k) {
-    const double mid = (cdf + 0.5 * wts[k]) / total;
-    Expect(
-        hy4_sample_row(dx, dim, dmask, temp, mid, scratch, &res, nullptr) == 0,
-        "sample_row masked softmax status");
-    Expect(res.degenerate == 0 && res.token == static_cast<int32_t>(allowed[k]),
-           "sample_row masked softmax bin");
-    cdf += wts[k];
+  for (const bool masked : {true, false}) {
+    for (uint64_t d = 0; d < 50; ++d) {
+      const uint64_t seed = 0x3fe5a5a5deadbeefull + d * 0x10001ull;
+      const float* row = x.data() + 3 * dim;
+      int32_t ref = -1, raw = -1;
+      double best = 0.0;
+      for (uint32_t i = 0; i < dim; ++i) {
+        if (!std::isfinite(row[i]))
+          continue;
+        if (raw < 0 || row[i] > row[raw])
+          raw = static_cast<int32_t>(i);
+        if (masked && !((mask[i >> 5] >> (i & 31)) & 1u))
+          continue;
+        const double v = row[i] + temp * HeadGumbel(seed, i);
+        if (ref < 0 || v > best) {
+          best = v;
+          ref = static_cast<int32_t>(i);
+        }
+      }
+      Expect(hy4_sample_row(dx + 3 * dim, dim, masked ? dmask : nullptr, temp,
+                            seed, scratch, &res, nullptr) == 0,
+             "sample_row draw status");
+      Expect(res.degenerate == 0 && res.token == ref && res.argmax == raw,
+             "sample_row draw");
+    }
   }
 
-  // Unmasked softmax on row 3.
-  double mx3 = -INFINITY;
-  for (uint32_t i = 0; i < dim; ++i)
-    mx3 = std::max<double>(mx3, x[3 * dim + i]);
-  double sum3 = 0.0;
-  for (uint32_t i = 0; i < dim; ++i)
-    sum3 += std::exp((static_cast<double>(x[3 * dim + i]) - mx3) / temp);
-  for (double u : {0.01, 0.25, 0.5, 0.75, 0.99}) {
-    double left = u * sum3;
-    int32_t ref_tok = static_cast<int32_t>(dim - 1);
-    for (uint32_t i = 0; i < dim; ++i) {
-      left -= std::exp((static_cast<double>(x[3 * dim + i]) - mx3) / temp);
-      if (left < 0.0) {
-        ref_tok = static_cast<int32_t>(i);
-        break;
-      }
-    }
-    Expect(hy4_sample_row(dx + 3 * dim, dim, nullptr, temp, u, scratch, &res,
-                          nullptr) == 0,
-           "sample_row unmasked softmax status");
-    Expect(res.degenerate == 0 && res.token == ref_tok,
-           "sample_row unmasked softmax exact");
+  // Their frequencies against softmax over the four admitted tokens.
+  double wts[4], total = 0.0;
+  for (int k = 0; k < 4; ++k)
+    total += wts[k] = std::exp((x[allowed[k]] - 4.0) / temp);
+  constexpr int kDraws = 4000;
+  int count[4] = {};
+  std::uniform_real_distribution<double> uniform;
+  for (int d = 0; d < kDraws; ++d) {
+    const double u = uniform(rng);
+    uint64_t seed;
+    std::memcpy(&seed, &u, 8);
+    (void)hy4_sample_row(dx, dim, dmask, temp, seed, scratch, &res, nullptr);
+    for (int k = 0; k < 4; ++k)
+      count[k] += res.token == static_cast<int32_t>(allowed[k]);
+  }
+  Expect(count[0] + count[1] + count[2] + count[3] == kDraws,
+         "sample_row stays in the mask");
+  for (int k = 0; k < 4; ++k) {
+    const double p = wts[k] / total;
+    Expect(std::fabs(count[k] - p * kDraws) <
+               5.0 * std::sqrt(p * (1 - p) * kDraws) + 1.0,
+           "sample_row frequencies");
   }
 
   // Empty mask -> degenerate.
   uint32_t* dzero = Device(std::vector<uint32_t>(nwords, 0));
-  Expect(hy4_sample_row(dx, dim, dzero, temp, 0.5, scratch, &res, nullptr) == 0,
+  Expect(hy4_sample_row(dx, dim, dzero, temp, 1, scratch, &res, nullptr) == 0,
          "sample_row empty mask status");
   Expect(res.degenerate == 1, "sample_row empty mask degenerate");
-}
-
-// Row i's noise of a draw, as the head screen's kernels compute it.
-double HeadGumbel(uint64_t seed, uint32_t i) {
-  uint64_t h = seed + (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
-  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
-  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
-  h ^= h >> 31;
-  const double v = (static_cast<double>(h >> 32) + 0.5) * 0x1p-32;
-  return -std::log(-std::log1p(-v));
 }
 
 void TestHeadScreen() {
@@ -2875,6 +3001,32 @@ void TestHeadScreen() {
     }
   }
 
+  // hy4_add_gumbel on the full logits, their last rows permuted as a drafter's
+  // table is, has its maximum at hy4_head_select's draw.
+  constexpr uint32_t kHead = 5000;
+  std::vector<int32_t> ids(rows - kHead);
+  std::iota(ids.begin(), ids.end(), static_cast<int32_t>(kHead));
+  std::shuffle(ids.begin(), ids.end(), rng);
+  int32_t* dids = Device(ids);
+  for (uint32_t t = 0; t < n; ++t) {
+    const uint64_t seed = 0x3fd1234500000000ull + t * 0x10001ull;
+    std::vector<float> l(y.begin() + t * rows, y.begin() + t * rows + kHead);
+    for (const int32_t id : ids)
+      l.push_back(y[t * rows + id]);
+    float* dl = Device(l);
+    Expect(hy4_add_gumbel(dl, kHead, dids, rows - kHead, 0.9f, seed, nullptr) ==
+                   0 &&
+               hy4_head_select(dw, rows, dx, t, 1, nullptr, 0.9f, seed, scratch,
+                               dout, nullptr) == 0,
+           "add gumbel status");
+    const auto noisy = Host(dl, rows);
+    const auto at = static_cast<uint32_t>(
+        std::max_element(noisy.begin(), noisy.end()) - noisy.begin());
+    Expect((at < kHead ? static_cast<int32_t>(at) : ids[at - kHead]) ==
+               Host(dout, 1)[0],
+           "add gumbel draws hy4_head_select's row");
+  }
+
   // One input of the batch, and its draws against softmax over four rows.
   const uint32_t t = 9, four[] = {12, 77, 4000, 8191};
   std::vector<uint32_t> few(rows / 32, 0);
@@ -2915,10 +3067,12 @@ void TestHeadScreen() {
              Host(dout, 1)[0] == -1,
          "head select empty mask");
 
-  // Filtered sampling (top_k, top_k+top_p, min_p, combined) against exact ref.
+  // Filtered sampling (top_k, top_k+top_p, min_p, top_p alone, min_p+top_p,
+  // combined) with Gumbel-max on both screened BF16 head and unscreened logits.
   auto ref_filtered = [&](uint32_t row_t, bool masked, float temperature,
-                          int32_t top_k, float top_p, float min_p, double u) {
-    std::vector<std::pair<double, int32_t>> cand;
+                          int32_t top_k, float top_p, float min_p,
+                          uint64_t seed) {
+    std::vector<std::pair<float, int32_t>> cand;
     for (uint32_t i = 0; i < rows; ++i) {
       if (masked && !((mask[i / 32] >> (i % 32)) & 1u))
         continue;
@@ -2929,39 +3083,44 @@ void TestHeadScreen() {
     });
     if (top_k > 0 && static_cast<size_t>(top_k) < cand.size())
       cand.resize(static_cast<size_t>(top_k));
-    const double mx = cand[0].first;
-    const double inv_t = 1.0 / temperature;
+    const double mx = static_cast<double>(cand[0].first);
+    const double inv_t = 1.0 / static_cast<double>(temperature);
     if (top_p < 1.0f && cand.size() > 1) {
       double sum = 0.0;
       for (const auto& c : cand)
-        sum += std::exp((c.first - mx) * inv_t);
+        sum += std::exp((static_cast<double>(c.first) - mx) * inv_t);
       double cum = 0.0;
       size_t keep = 0;
       while (keep < cand.size()) {
-        cum += std::exp((cand[keep].first - mx) * inv_t);
+        cum += std::exp((static_cast<double>(cand[keep].first) - mx) * inv_t);
         ++keep;
-        if (cum >= top_p * sum)
+        if (cum >= static_cast<double>(top_p) * sum)
           break;
       }
       cand.resize(keep);
     }
     if (min_p > 0.0f && cand.size() > 1) {
-      const double thr = temperature * std::log(static_cast<double>(min_p));
+      const double thr = static_cast<double>(temperature) *
+                         std::log(static_cast<double>(min_p));
       size_t keep = 0;
-      while (keep < cand.size() && cand[keep].first - mx >= thr)
+      while (keep < cand.size() &&
+             static_cast<double>(cand[keep].first) - mx >= thr)
         ++keep;
       cand.resize(std::max<size_t>(1, keep));
     }
-    double total = 0.0;
-    for (const auto& c : cand)
-      total += std::exp((c.first - mx) * inv_t);
-    double acc = 0.0;
+    int32_t best_row = -1;
+    float best_sc = 0.0f;
     for (const auto& c : cand) {
-      acc += std::exp((c.first - mx) * inv_t);
-      if (acc >= u * total)
-        return c.second;
+      const float sc =
+          c.first +
+          temperature * HeadGumbel(seed, static_cast<uint32_t>(c.second));
+      if (best_row < 0 || sc > best_sc ||
+          (sc == best_sc && c.second < best_row)) {
+        best_sc = sc;
+        best_row = c.second;
+      }
     }
-    return cand.back().second;
+    return best_row;
   };
   struct FilterCase {
     int32_t top_k;
@@ -2969,22 +3128,50 @@ void TestHeadScreen() {
     float min_p;
   };
   const FilterCase fcases[] = {
-      {40, 1.0f, 0.0f},
-      {40, 0.9f, 0.0f},
-      {0, 1.0f, 0.05f},
-      {64, 0.95f, 0.05f},
+      {40, 1.0f, 0.0f}, {40, 0.9f, 0.0f}, {0, 1.0f, 0.05f},
+      {0, 0.9f, 0.0f},  {0, 0.9f, 0.05f}, {64, 0.95f, 0.05f},
   };
+  void* s_scratch = Device(std::vector<uint8_t>(HY4_SAMPLE_SCRATCH_BYTES));
+  int32_t ref_raw_argmax = -1;
+  float ref_raw_best = 0.0f;
+  for (uint32_t i = 0; i < rows; ++i) {
+    if (ref_raw_argmax < 0 || y[3 * rows + i] > ref_raw_best) {
+      ref_raw_best = y[3 * rows + i];
+      ref_raw_argmax = static_cast<int32_t>(i);
+    }
+  }
   for (const auto& fc : fcases) {
     for (const bool masked : {false, true}) {
-      for (const double u : {0.0, 0.13, 0.47, 0.89, 0.999}) {
+      for (uint64_t draw = 0; draw < 5; ++draw) {
+        const uint64_t seed = 0x3fe5a5a5deadbeefull + draw * 0x10001ull;
+        const int32_t want =
+            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, seed);
         Expect(hy4_head_sample_filtered(
                    dw, rows, dx, 3, masked ? dmask : nullptr, 0.9f, fc.top_k,
-                   fc.top_p, fc.min_p, 1, u, scratch, dout, nullptr) == 0,
+                   fc.top_p, fc.min_p, 1, seed, scratch, dout, nullptr) == 0,
                "head sample filtered status");
         const int32_t got = Host(dout, 1)[0];
-        const int32_t want =
-            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, u);
-        Expect(got == want, "head sample filtered exact match");
+        // Screened top_p may return -1 when its tail bound straddles a boundary
+        // (caller falls back to exact host Gumbel-max), otherwise must match.
+        if (got >= 0) {
+          Expect(got == want, "head sample filtered exact match");
+        } else {
+          Expect(fc.top_k == 0 && fc.top_p < 1.0f,
+                 "non-top_p filtered screen should not return -1");
+        }
+        hy4_sample_result sres{};
+        Expect(hy4_sample_row_filtered(dy + 3 * rows, rows,
+                                       masked ? dmask : nullptr, 0.9f, fc.top_k,
+                                       fc.top_p, fc.min_p, 1, seed, s_scratch,
+                                       &sres, nullptr) == 0,
+               "sample row filtered status");
+        Expect(sres.argmax == ref_raw_argmax, "sample row filtered raw argmax");
+        if (!sres.degenerate) {
+          Expect(sres.token == want, "sample row filtered exact match");
+        } else {
+          Expect(fc.top_k == 0 && fc.top_p < 1.0f,
+                 "non-top_p sample row filtered should not degenerate");
+        }
       }
     }
   }

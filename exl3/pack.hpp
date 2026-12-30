@@ -61,9 +61,12 @@ struct PackTensor {
 class Pack {
 public:
   /// Maps the checkpoint under `directory`. Every safetensors file found
-  /// there is indexed; `config.json` must exist.
+  /// there is indexed; `config.json` must exist. A non-empty `only` names the
+  /// one safetensors file to index instead, for a directory whose weights are
+  /// in another format.
   [[nodiscard]] static std::unique_ptr<Pack> Open(
-      const std::filesystem::path& directory, std::string* error);
+      const std::filesystem::path& directory, std::string* error,
+      std::string_view only = {});
 
   [[nodiscard]] const PackTensor* Find(std::string_view name) const noexcept;
   [[nodiscard]] const json::Value& Config() const noexcept { return config_; }

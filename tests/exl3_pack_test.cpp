@@ -262,6 +262,26 @@ void Malformed() {
   }
 }
 
+// A named file is indexed alone: a HaloTQ checkpoint keeps its Engram tables in
+// one safetensors file, and others beside it must not count.
+void NamedFile() {
+  TempDir dir("only");
+  WriteText(dir.path() / "config.json", kExl3Config);
+  WriteSafetensors(dir.path() / "a.safetensors",
+                   "{" + Entry("w", "F16", "[2]", 0, 4) + "}", 4);
+  WriteText(dir.path() / "b.safetensors", "broken");
+  std::string error;
+  const auto pack = fmt::Pack::Open(dir.path(), &error, "a.safetensors");
+  Expect(pack != nullptr && pack->TensorCount() == 1 && pack->Find("w"),
+         "named file opens alone: " + error);
+  Expect(fmt::Pack::Open(dir.path(), &error) == nullptr,
+         "without a name every file counts");
+  error.clear();
+  Expect(fmt::Pack::Open(dir.path(), &error, "c.safetensors") == nullptr &&
+             error.find("c.safetensors") != std::string::npos,
+         "missing named file rejected: " + error);
+}
+
 // Engram layers without the head count leave no Engram dimension: the config
 // is refused before the loader would divide by it.
 void IncompleteEngram() {
@@ -293,6 +313,7 @@ int main() {
   ValidPack();
   Detection();
   Malformed();
+  NamedFile();
   IncompleteEngram();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);

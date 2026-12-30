@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -751,7 +752,8 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
 bool Drafter::AddTable() {
   Table table;
   if (!DeviceAlloc(reinterpret_cast<std::uint8_t**>(&table.rows),
-                   table_capacity_ * row_bytes_, &allocations_))
+                   table_capacity_ * row_bytes_, &allocations_) ||
+      !DeviceAlloc(&table.dev_ids, table_capacity_, &allocations_))
     return false;
   if (from_anchor_) {
     if (!DeviceAlloc(reinterpret_cast<std::uint8_t**>(&table.lc_rows),
@@ -828,6 +830,9 @@ bool Drafter::SyncTable(Table& table, const Session& session,
       head_.data, row_bytes_, dev_new, added,
       static_cast<std::uint8_t*>(table.rows) + table.ids.size() * row_bytes_,
       st));
+  HY4_CHECK(hipMemcpyAsync(table.dev_ids + table.ids.size(), dev_new,
+                           added * sizeof(std::int32_t),
+                           hipMemcpyDeviceToDevice, st));
   if (from_anchor_)
     HY4_CHECK(hy4_gather_rows(lc_out_.data, kLcRowBytes, dev_new, added,
                               static_cast<std::uint8_t*>(table.lc_rows) +
@@ -852,12 +857,14 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
                          std::span<std::vector<std::int32_t>* const> drafts,
                          std::string* error, std::uint32_t total_budget,
                          float min_accept_first,
-                         std::span<const std::vector<std::int32_t>> forced) {
+                         std::span<const std::vector<std::int32_t>> forced,
+                         std::span<const Noise> noise) {
   const auto ns = static_cast<std::uint32_t>(sessions.size());
   if (ns == 0)
     return true;
   if (ns > kMaxSessions || anchors.size() != ns || counts.size() != ns ||
-      drafts.size() != ns || (!forced.empty() && forced.size() != ns))
+      drafts.size() != ns || (!forced.empty() && forced.size() != ns) ||
+      (!noise.empty() && noise.size() != ns))
     return Fail(error, "hy4 dfly: bad draft batch");
   std::uint32_t max_count = 0;
   for (std::uint32_t s = 0; s < ns; ++s) {
@@ -884,7 +891,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   Buffers& b = *buf_;
   hipStream_t st = target_.stream();
   const Exec ex{st, target_.blas_, false, target_.gemv_scratch_,
-                target_.exl3_scratch_.xh ? &target_.exl3_scratch_ : nullptr};
+                target_.exl3_scratch_.xh ? &target_.exl3_scratch_ : nullptr,
+                target_.halotq_scratch_.xq ? &target_.halotq_scratch_ : nullptr};
   // Session s's block is rows s * B .. s * B + B - 1.
   const std::uint32_t n = ns * B;
   ++batches_;
@@ -1392,6 +1400,11 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
                             logits + head_rows_, table_rows, st));
         }
       }
+      if (!noise.empty() && k <= noise[s].draws.size())
+        HY4_CHECK(hy4_add_gumbel(
+            logits, head_rows_, table_rows ? tables[s]->dev_ids : nullptr,
+            table_rows, noise[s].temperature,
+            std::bit_cast<std::uint64_t>(noise[s].draws[k - 1]), st));
       HY4_CHECK(hy4_argmax(logits, head_rows_ + table_rows, b.best_work,
                            b.best + r, st));
     }

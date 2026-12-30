@@ -3,13 +3,12 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
-
-#include "runtime/hy4_vision_gemm.hpp"
 
 namespace gufo::models::hy4_flash {
 
@@ -31,9 +30,10 @@ private:
   std::uint32_t width_;
 };
 
-/// Hy4 Flash's vision tower and merger from the `mmproj` BF16 GGUF, in FP32
-/// on the GPU (docs/PLAN.md, decision 19): an image whose sides are
-/// multiples of kFactor becomes (h / kFactor) * (w / kFactor + 1) rows.
+/// Hy4 Flash's vision tower and merger from the `mmproj` BF16 GGUF
+/// (docs/PLAN.md, decision 19), with FP16 operands and FP32 sums and residual:
+/// an image whose sides are multiples of kFactor becomes
+/// (h / kFactor) * (w / kFactor + 1) rows.
 class VisionEncoder {
 public:
   static constexpr std::uint32_t kPatch = 16;
@@ -51,11 +51,6 @@ public:
   /// SHA-256 (hex) of the GGUF file, computed once.
   [[nodiscard]] const std::string& Identity() const;
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
-  /// GEMM shapes on hipBLASLt, of kGemmShapes; the rest use hipBLAS.
-  [[nodiscard]] std::size_t LtGemmShapes() const {
-    return gemm_->TunedShapes();
-  }
-  static constexpr std::size_t kGemmShapes = 7;
 
   /// Encodes RGB8 pixels [height][width][3]; both sides multiples of
   /// kFactor. Calls are serialized by the caller.
@@ -64,7 +59,19 @@ public:
       std::string* error);
 
 private:
-  struct Layer;
+  // A projection's FP16 fragments and FP32 bias (kernels/rocm/hy4_vision.hpp).
+  struct Projection {
+    std::uint16_t* weight = nullptr;
+    float* bias = nullptr;
+  };
+  struct Norm {
+    float* weight = nullptr;
+    float* bias = nullptr;
+  };
+  struct Layer {
+    Norm attention_norm, ffn_norm;
+    Projection qkv, out, up, down;
+  };
   VisionEncoder() = default;
 
   std::string path_;
@@ -72,20 +79,13 @@ private:
   mutable std::string identity_;
   std::uint32_t out_width_ = 0;
   hipStream_t stream_ = nullptr;
-  std::unique_ptr<VisionGemm> gemm_;
+  Projection patch_, merge_, project_;
   std::vector<Layer> layers_;
-  // Matrices are binary16 bits.
-  const std::uint16_t* patch_w_ = nullptr;  // [hidden][3 * kPatch * kPatch]
-  const float* patch_b_ = nullptr;
-  std::vector<float> positions_;  // [grid][grid][hidden], host
-  std::uint32_t grid_ = 0;        // learned position grid side
-  const float* merge_norm_ = nullptr;
-  const std::uint16_t* merge_w_ = nullptr;  // [4 hidden][4 hidden]
-  const float* merge_b_ = nullptr;
-  const std::uint16_t* proj_w_ = nullptr;  // [out_width][4 hidden]
-  const float* proj_b_ = nullptr;
-  const float* newline_ = nullptr;  // [out_width]
-  std::vector<void*> allocations_;
+  float* positions_ = nullptr;   // [grid][grid][hidden]
+  std::uint32_t grid_ = 0;       // learned position grid side
+  float* merge_norm_ = nullptr;  // [hidden]
+  float* newline_ = nullptr;     // [out_width]
+  void* weights_ = nullptr;      // the allocation all of them are in
   std::uint64_t resident_bytes_ = 0;
 };
 

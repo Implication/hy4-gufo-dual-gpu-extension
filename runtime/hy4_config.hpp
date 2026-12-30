@@ -79,7 +79,8 @@ struct Config {
                               std::string* error);
 
 /// Reads the `hy_v4_flash` configuration from an EXL3 safetensors pack
-/// (`config.json` plus the Engram hash tables in the pack).
+/// (`config.json` plus the Engram hash tables in the pack). A HaloTQ
+/// checkpoint keeps those tables in the same tensors.
 [[nodiscard]] bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c,
                                       std::string* error);
 

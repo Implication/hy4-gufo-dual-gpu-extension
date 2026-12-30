@@ -1,5 +1,6 @@
 // Hy4 Flash vision tower and merger (docs/PLAN.md, decision 19), after
-// Transformers' HYV4VLVisionModel.
+// Transformers' HYV4VLVisionModel. The kernels and how the encoder runs them
+// follow Gufo's Qwen vision encoder (UPSTREAM.md).
 #include "runtime/hy4_vision.hpp"
 
 #include <hip/hip_runtime.h>
@@ -7,57 +8,26 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <string_view>
-#include <type_traits>
+#include <utility>
 
-#include "kernels/rocm/hy4_kernels.h"
-#include "kernels/rocm/hy4_vision.h"
+#include "kernels/rocm/hy4_vision.hpp"
 
 namespace gufo::models::hy4_flash {
 namespace {
 
-constexpr std::uint32_t kHidden = 1152;
-constexpr std::uint32_t kHeads = 16;
-constexpr std::uint32_t kHeadDim = kHidden / kHeads;
-constexpr std::uint32_t kFfn = 4304;
-constexpr std::uint32_t kLayers = 27;
-constexpr std::uint32_t kPatchValues =
-    3 * VisionEncoder::kPatch * VisionEncoder::kPatch;
-constexpr float kNormEps = 1e-5f;
+using vision::kFfn;
+using vision::kHeads;
+using vision::kHidden;
+using vision::kMergeHidden;
+using vision::kPatchPixels;
 
-// Binary16 bits of v, rounded to nearest even (the weights are well inside
-// the binary16 range).
-std::uint16_t ToHalfBits(float v) {
-  std::uint32_t x;
-  std::memcpy(&x, &v, sizeof x);
-  const std::uint32_t sign = (x >> 16) & 0x8000u;
-  const std::int32_t exp =
-      static_cast<std::int32_t>((x >> 23) & 0xff) - 127 + 15;
-  std::uint32_t mant = x & 0x7fffffu;
-  if (exp >= 31)
-    return static_cast<std::uint16_t>(sign | 0x7bffu);
-  if (exp <= 0) {
-    if (exp < -10)
-      return static_cast<std::uint16_t>(sign);
-    mant |= 0x800000u;
-    const std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
-    std::uint32_t half = mant >> shift;
-    const std::uint32_t rest = mant & ((1u << shift) - 1);
-    const std::uint32_t mid = 1u << (shift - 1);
-    if (rest > mid || (rest == mid && (half & 1)))
-      ++half;
-    return static_cast<std::uint16_t>(sign | half);
-  }
-  std::uint32_t half = (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13);
-  const std::uint32_t rest = mant & 0x1fffu;
-  if (rest > 0x1000u || (rest == 0x1000u && (half & 1)))
-    ++half;
-  if (half >= 0x7c00u)
-    half = 0x7bffu;
-  return static_cast<std::uint16_t>(sign | half);
-}
+constexpr std::uint32_t kLayers = 27;
+static_assert(kPatchPixels ==
+              3 * VisionEncoder::kPatch * VisionEncoder::kPatch);
 
 bool Fail(std::string* error, std::string message) {
   if (error)
@@ -65,42 +35,52 @@ bool Fail(std::string* error, std::string message) {
   return false;
 }
 
-std::string HipError(std::string_view what, hipError_t status) {
-  return "hy4 vision: " + std::string(what) + ": " + hipGetErrorString(status);
+bool Check(std::string_view what, hipError_t status, std::string* error) {
+  return status == hipSuccess ||
+         Fail(error, "hy4 vision: " + std::string(what) + ": " +
+                         hipGetErrorString(status));
 }
 
-#define HY4V_CHECK(expr)                                       \
-  do {                                                         \
-    if ((expr) != 0)                                           \
-      return Fail(error, "hy4 vision: kernel failed: " #expr); \
-  } while (0)
-
-// A device buffer freed on scope exit.
+// Device or pinned host memory, freed on scope exit.
 struct Buffer {
-  float* data = nullptr;
+  void* data = nullptr;
+  bool host = false;
+  Buffer() = default;
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
   ~Buffer() {
     if (data)
-      (void)hipFree(data);
+      (void)(host ? hipHostFree(data) : hipFree(data));
   }
-  bool Allocate(std::uint64_t floats, std::string* error) {
-    const hipError_t status = hipMalloc(&data, floats * sizeof(float));
-    if (status != hipSuccess) {
-      data = nullptr;
-      return Fail(error, HipError("scratch allocation", status));
-    }
-    return true;
+  bool Allocate(std::size_t bytes, std::string* error) {
+    return Check("allocation", hipMalloc(&data, bytes), error);
   }
+  bool AllocateHost(std::size_t bytes, std::string* error) {
+    host = true;
+    return Check("host allocation", hipHostMalloc(&data, bytes, 0), error);
+  }
+  template<class T>
+  [[nodiscard]] T* As(std::size_t offset = 0) const {
+    return reinterpret_cast<T*>(static_cast<std::byte*>(data) + offset);
+  }
+};
+
+// Offsets of parts that share one allocation.
+class Layout {
+public:
+  explicit Layout(std::size_t alignment, std::size_t slack = 0)
+      : alignment_(alignment), slack_(slack) {}
+  std::size_t Add(std::size_t bytes) {
+    return std::exchange(bytes_, (bytes_ + bytes + slack_ + alignment_ - 1) /
+                                     alignment_ * alignment_);
+  }
+  [[nodiscard]] std::size_t bytes() const { return bytes_; }
+
+private:
+  std::size_t alignment_, slack_, bytes_ = 0;
 };
 
 }  // namespace
-
-// Matrices are binary16 bits (BF16 weights converted on upload); norms and
-// biases FP32.
-struct VisionEncoder::Layer {
-  const float *ln1_w, *ln1_b, *q_b, *k_b, *v_b, *o_b, *ln2_w, *ln2_b, *up_b,
-      *down_b;
-  const std::uint16_t *q_w, *k_w, *v_w, *o_w, *up_w, *down_w;
-};
 
 DeviceRows::~DeviceRows() {
   if (data_)
@@ -108,9 +88,8 @@ DeviceRows::~DeviceRows() {
 }
 
 VisionEncoder::~VisionEncoder() {
-  gemm_.reset();
-  for (void* p : allocations_)
-    (void)hipFree(p);
+  if (weights_)
+    (void)hipFree(weights_);
 }
 
 std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
@@ -146,105 +125,137 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
   e->path_ = path;
   e->out_width_ = out_width;
   e->stream_ = stream;
-  e->gemm_ = VisionGemm::Create(stream, error);
-  if (!e->gemm_)
-    return nullptr;
+  e->layers_.resize(kLayers);
 
-  // Every weight is uploaded as FP32.
-  std::vector<float> host;
-  const auto to_f32 = [&](const core::GgufTensorInfo& t) -> bool {
-    const std::uint64_t count = t.ElementCount();
-    host.resize(count);
-    if (t.type == core::GgmlType::kF32) {
-      std::memcpy(host.data(), t.data, count * sizeof(float));
-    } else if (t.type == core::GgmlType::kBF16) {
-      const auto* src = static_cast<const std::uint16_t*>(t.data);
-      for (std::uint64_t i = 0; i < count; ++i) {
-        const std::uint32_t bits = std::uint32_t{src[i]} << 16;
-        std::memcpy(&host[i], &bits, sizeof bits);
-      }
-    } else {
-      return Fail(error, "hy4 vision: " + std::string(t.name) +
-                             " is neither F32 nor BF16");
-    }
-    return true;
-  };
-  std::vector<std::uint16_t> halves;
-  const auto get = [&](const std::string& name, std::uint64_t count,
-                       auto** out) -> bool {
-    using T = std::remove_const_t<
-        std::remove_pointer_t<std::remove_pointer_t<decltype(out)>>>;
-    constexpr bool kHalf = std::is_same_v<T, std::uint16_t>;
+  // Every weight has a place in one allocation and a step that fills it from
+  // `staging`, pinned memory for the largest tensor.
+  Layout layout(256);
+  Buffer staging;
+  std::size_t staging_bytes = 0;
+  std::vector<std::function<bool(std::byte*)>> uploads;
+  const auto find = [&](const std::string& name, std::uint64_t count,
+                        bool bf16) -> const core::GgufTensorInfo* {
     const auto* t = r.FindTensor(name);
     if (!t)
-      return Fail(error, "hy4 vision: missing tensor " + name);
-    if (t->ElementCount() != count)
-      return Fail(error, "hy4 vision: unexpected size of " + name);
-    if (!to_f32(*t))
+      Fail(error, "hy4 vision: missing tensor " + name);
+    else if (t->ElementCount() != count)
+      Fail(error, "hy4 vision: unexpected size of " + name);
+    else if (t->type != core::GgmlType::kF32 &&
+             !(bf16 && t->type == core::GgmlType::kBF16))
+      Fail(error, "hy4 vision: unexpected type of " + name);
+    else
+      return t;
+    return nullptr;
+  };
+  // The staging copy must stay until the kernel that reads it is done.
+  const auto finish = [&] {
+    return Check("weight upload", hipGetLastError(), error) &&
+           Check("weight upload", hipStreamSynchronize(stream), error);
+  };
+  const auto floats = [&](const std::string& name, std::uint64_t count,
+                          float** out) {
+    const auto* t = find(name, count, false);
+    if (!t)
       return false;
-    const void* source = host.data();
-    std::uint64_t bytes = count * sizeof(float);
-    if constexpr (kHalf) {
-      halves.resize(count);
-      for (std::uint64_t i = 0; i < count; ++i)
-        halves[i] = ToHalfBits(host[i]);
-      source = halves.data();
-      bytes = count * sizeof(std::uint16_t);
+    const std::size_t bytes = count * sizeof(float);
+    staging_bytes = std::max(staging_bytes, bytes);
+    uploads.emplace_back(
+        [=, &staging, &finish, at = layout.Add(bytes)](std::byte* memory) {
+          *out = reinterpret_cast<float*>(memory + at);
+          std::memcpy(staging.data, t->data, bytes);
+          return Check("weight upload",
+                       hipMemcpyAsync(*out, staging.data, bytes,
+                                      hipMemcpyHostToDevice, stream),
+                       error) &&
+                 finish();
+        });
+    return true;
+  };
+  // A projection whose rows are those of `names`, one tensor after the other.
+  const auto projection = [&](const std::vector<std::string>& names,
+                              std::uint32_t channels, std::uint32_t inner,
+                              vision::Weights kind, Projection* out) {
+    const std::uint64_t count = std::uint64_t{channels} * inner / names.size();
+    const std::uint64_t biases = channels / names.size();
+    std::vector<const core::GgufTensorInfo*> weights, bias;
+    for (const auto& name : names) {
+      weights.push_back(find(name + ".weight", count, true));
+      bias.push_back(find(name + ".bias", biases, false));
+      if (!weights.back() || !bias.back())
+        return false;
+      if (weights.back()->type != weights.front()->type)
+        return Fail(error, "hy4 vision: mixed types of " + name);
     }
-    void* dev = nullptr;
-    const hipError_t status = hipMalloc(&dev, bytes);
-    if (status != hipSuccess)
-      return Fail(error, HipError("weight allocation", status));
-    e->allocations_.push_back(dev);
-    if (hipMemcpy(dev, source, bytes, hipMemcpyHostToDevice) != hipSuccess) {
-      return Fail(error, "hy4 vision: weight upload failed");
-    }
-    e->resident_bytes_ += bytes;
-    *out = static_cast<const T*>(dev);
+    const bool bf16 = weights.front()->type == core::GgmlType::kBF16;
+    const std::size_t bytes = count * (bf16 ? 2 : 4);
+    const std::size_t padded = vision::PaddedChannels(channels);
+    staging_bytes = std::max(staging_bytes, bytes * names.size());
+    uploads.emplace_back([=, &staging, &finish,
+                          weight_at = layout.Add(padded * inner * 2),
+                          bias_at = layout.Add(padded * sizeof(float))](
+                             std::byte* memory) {
+      out->weight = reinterpret_cast<std::uint16_t*>(memory + weight_at);
+      out->bias = reinterpret_cast<float*>(memory + bias_at);
+      for (std::size_t i = 0; i < weights.size(); ++i)
+        std::memcpy(staging.As<std::byte>(i * bytes), weights[i]->data, bytes);
+      if (bf16)
+        vision::LaunchPackWeights(staging.As<std::uint16_t>(), out->weight,
+                                  channels, inner, kind, stream);
+      else
+        vision::LaunchPackWeights(staging.As<float>(), out->weight, channels,
+                                  inner, kind, stream);
+      if (!finish())
+        return false;
+      for (std::size_t i = 0; i < bias.size(); ++i)
+        std::memcpy(staging.As<float>(i * biases * sizeof(float)),
+                    bias[i]->data, biases * sizeof(float));
+      vision::LaunchPackBias(staging.As<float>(), out->bias, channels, stream);
+      return finish();
+    });
+    return true;
+  };
+  // The kernel takes a patch's pixels minus 128 in the order of the image. The
+  // model's pixels are planes of 2 / 255 of that plus 1 / 255.
+  const auto patches = [&] {
+    const std::uint64_t count = std::uint64_t{kHidden} * kPatchPixels;
+    const auto* weight = find("v.patch_embd.weight", count, false);
+    const auto* bias = find("v.patch_embd.bias", kHidden, false);
+    if (!weight || !bias)
+      return false;
+    staging_bytes = std::max(staging_bytes, count * sizeof(float));
+    uploads.emplace_back([=, &e, &staging, &finish,
+                          weight_at = layout.Add(count * 2),
+                          bias_at = layout.Add(kHidden * sizeof(float))](
+                             std::byte* memory) {
+      e->patch_.weight = reinterpret_cast<std::uint16_t*>(memory + weight_at);
+      e->patch_.bias = reinterpret_cast<float*>(memory + bias_at);
+      const auto* source = static_cast<const float*>(weight->data);
+      std::vector<float> shifted(kHidden);
+      for (std::uint32_t h = 0; h < kHidden; ++h) {
+        double sum = 0;
+        for (std::uint32_t i = 0; i < kPatchPixels; ++i) {
+          const float w = source[(h * 3 + i % 3) * (kPatch * kPatch) + i / 3];
+          staging.As<float>()[h * kPatchPixels + i] = w;
+          sum += w;
+        }
+        shifted[h] = static_cast<float>(
+            static_cast<const float*>(bias->data)[h] + sum / 255);
+      }
+      vision::LaunchPackWeights(staging.As<float>(), e->patch_.weight, kHidden,
+                                kPatchPixels, vision::Weights::kPlain, stream);
+      if (!finish())
+        return false;
+      std::memcpy(staging.data, shifted.data(), kHidden * sizeof(float));
+      vision::LaunchPackBias(staging.As<float>(), e->patch_.bias, kHidden,
+                             stream);
+      return finish();
+    });
     return true;
   };
 
-  bool ok =
-      get("v.patch_embd.weight", std::uint64_t{kHidden} * kPatchValues,
-          &e->patch_w_) &&
-      get("v.patch_embd.bias", kHidden, &e->patch_b_) &&
-      get("mm.pre_norm.weight", kHidden, &e->merge_norm_) &&
-      get("mm.0.weight", std::uint64_t{4 * kHidden} * 4 * kHidden,
-          &e->merge_w_) &&
-      get("mm.0.bias", 4 * kHidden, &e->merge_b_) &&
-      get("mm.2.weight", std::uint64_t{out_width} * 4 * kHidden, &e->proj_w_) &&
-      get("mm.2.bias", out_width, &e->proj_b_) &&
-      get("v.image_newline", out_width, &e->newline_);
-  e->layers_.resize(kLayers);
-  for (std::uint32_t i = 0; ok && i < kLayers; ++i) {
-    Layer& l = e->layers_[i];
-    const std::string p = "v.blk." + std::to_string(i) + ".";
-    const std::uint64_t sq = std::uint64_t{kHidden} * kHidden;
-    const std::uint64_t ff = std::uint64_t{kHidden} * kFfn;
-    ok = get(p + "ln1.weight", kHidden, &l.ln1_w) &&
-         get(p + "ln1.bias", kHidden, &l.ln1_b) &&
-         get(p + "attn_q.weight", sq, &l.q_w) &&
-         get(p + "attn_q.bias", kHidden, &l.q_b) &&
-         get(p + "attn_k.weight", sq, &l.k_w) &&
-         get(p + "attn_k.bias", kHidden, &l.k_b) &&
-         get(p + "attn_v.weight", sq, &l.v_w) &&
-         get(p + "attn_v.bias", kHidden, &l.v_b) &&
-         get(p + "attn_out.weight", sq, &l.o_w) &&
-         get(p + "attn_out.bias", kHidden, &l.o_b) &&
-         get(p + "ln2.weight", kHidden, &l.ln2_w) &&
-         get(p + "ln2.bias", kHidden, &l.ln2_b) &&
-         get(p + "ffn_up.weight", ff, &l.up_w) &&
-         get(p + "ffn_up.bias", kFfn, &l.up_b) &&
-         get(p + "ffn_down.weight", ff, &l.down_w) &&
-         get(p + "ffn_down.bias", kHidden, &l.down_b);
-  }
-  if (!ok)
-    return nullptr;
-
-  // The learned position grid stays on the host: each image interpolates it.
   const auto* positions = r.FindTensor("v.position_embd.weight");
   if (!positions || positions->dimensions.size() != 2 ||
-      positions->dimensions[0] != kHidden || !to_f32(*positions)) {
+      positions->dimensions[0] != kHidden) {
     Fail(error, "hy4 vision: missing or unexpected v.position_embd.weight");
     return nullptr;
   }
@@ -255,24 +266,39 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
     Fail(error, "hy4 vision: the position grid is not square");
     return nullptr;
   }
-  e->positions_ = std::move(host);
 
-  // One algorithm per GEMM shape, timed on 1,024 rows (VisionGemm).
-  constexpr std::uint32_t kTuneRows = 1024;
-  const Layer& l = e->layers_[0];
-  VisionGemm& g = *e->gemm_;
-  if (!g.Tune(e->patch_w_, kHidden, kPatchValues, e->patch_b_, true, kTuneRows,
-              error) ||
-      !g.Tune(l.q_w, kHidden, kHidden, l.q_b, false, kTuneRows, error) ||
-      !g.Tune(l.o_w, kHidden, kHidden, l.o_b, true, kTuneRows, error) ||
-      !g.Tune(l.up_w, kFfn, kHidden, l.up_b, false, kTuneRows, error) ||
-      !g.Tune(l.down_w, kHidden, kFfn, l.down_b, true, kTuneRows, error) ||
-      !g.Tune(e->merge_w_, 4 * kHidden, 4 * kHidden, e->merge_b_, false,
-              kTuneRows / 4, error) ||
-      !g.Tune(e->proj_w_, out_width, 4 * kHidden, e->proj_b_, false,
-              kTuneRows / 4, error)) {
+  using vision::Weights;
+  bool ok = patches() &&
+            floats("v.position_embd.weight", cells * kHidden, &e->positions_) &&
+            floats("mm.pre_norm.weight", kHidden, &e->merge_norm_) &&
+            projection({"mm.0"}, kMergeHidden, kMergeHidden, Weights::kMerge,
+                       &e->merge_) &&
+            projection({"mm.2"}, out_width, kMergeHidden, Weights::kPlain,
+                       &e->project_) &&
+            floats("v.image_newline", out_width, &e->newline_);
+  for (std::uint32_t i = 0; ok && i < kLayers; ++i) {
+    Layer& l = e->layers_[i];
+    const std::string p = "v.blk." + std::to_string(i) + ".";
+    ok = floats(p + "ln1.weight", kHidden, &l.attention_norm.weight) &&
+         floats(p + "ln1.bias", kHidden, &l.attention_norm.bias) &&
+         projection({p + "attn_q", p + "attn_k", p + "attn_v"}, 3 * kHidden,
+                    kHidden, Weights::kQkv, &l.qkv) &&
+         projection({p + "attn_out"}, kHidden, kHidden, Weights::kPlain,
+                    &l.out) &&
+         floats(p + "ln2.weight", kHidden, &l.ffn_norm.weight) &&
+         floats(p + "ln2.bias", kHidden, &l.ffn_norm.bias) &&
+         projection({p + "ffn_up"}, kFfn, kHidden, Weights::kPlain, &l.up) &&
+         projection({p + "ffn_down"}, kHidden, kFfn, Weights::kPlain, &l.down);
+  }
+  if (!ok || !staging.AllocateHost(staging_bytes, error) ||
+      !Check("weight allocation", hipMalloc(&e->weights_, layout.bytes()),
+             error)) {
     return nullptr;
   }
+  e->resident_bytes_ = layout.bytes();
+  for (const auto& upload : uploads)
+    if (!upload(static_cast<std::byte*>(e->weights_)))
+      return nullptr;
   return e;
 }
 
@@ -293,170 +319,111 @@ std::shared_ptr<const DeviceRows> VisionEncoder::Encode(const std::uint8_t* rgb,
   }
   const std::uint32_t gh = height / kPatch;
   const std::uint32_t gw = width / kPatch;
-  const std::uint32_t n = gh * gw;
   const std::uint32_t oh = gh / kMerge;
   const std::uint32_t ow = gw / kMerge;
   const std::uint32_t merged = oh * ow;
   hipStream_t st = stream_;
 
-  // Patches in raster order, each (channel, y, x), rescaled and normalized
-  // with mean and std 0.5.
-  std::vector<float> patches(std::size_t{n} * kPatchValues);
-  for (std::uint32_t py = 0; py < gh; ++py) {
-    for (std::uint32_t px = 0; px < gw; ++px) {
-      float* out = patches.data() + (std::size_t{py} * gw + px) * kPatchValues;
-      for (std::uint32_t c = 0; c < 3; ++c) {
-        for (std::uint32_t y = 0; y < kPatch; ++y) {
-          for (std::uint32_t x = 0; x < kPatch; ++x) {
-            const std::size_t at =
-                ((std::size_t{py} * kPatch + y) * width + px * kPatch + x) * 3 +
-                c;
-            const float v = static_cast<float>(rgb[at]) * 0.00392156862745098f;
-            out[(c * kPatch + y) * kPatch + x] = (v - 0.5f) / 0.5f;
-          }
-        }
-      }
-    }
-  }
-  // The position grid, interpolated bilinearly as torch's interpolate with
-  // scale_factor (side + 0.1) / grid and align_corners false.
-  std::vector<float> pos(std::size_t{n} * kHidden);
-  struct Tap {
-    std::uint32_t i0, i1;
-    float l0, l1;
-  };
-  const auto taps = [&](std::uint32_t side) {
-    std::vector<Tap> result(side);
-    const float scale =
-        static_cast<float>(1.0 / ((static_cast<double>(side) + 0.1) / grid_));
-    for (std::uint32_t d = 0; d < side; ++d) {
-      const float src =
-          std::max(scale * (static_cast<float>(d) + 0.5f) - 0.5f, 0.0f);
-      const auto i0 = static_cast<std::uint32_t>(src);
-      const std::uint32_t i1 = i0 + (i0 < grid_ - 1 ? 1 : 0);
-      const float l1 = src - static_cast<float>(i0);
-      result[d] = {i0, i1, 1.0f - l1, l1};
-    }
-    return result;
-  };
-  const auto ty = taps(gh);
-  const auto tx = taps(gw);
-  for (std::uint32_t y = 0; y < gh; ++y) {
-    for (std::uint32_t x = 0; x < gw; ++x) {
-      const float* p00 = positions_.data() +
-                         (std::size_t{ty[y].i0} * grid_ + tx[x].i0) * kHidden;
-      const float* p01 = positions_.data() +
-                         (std::size_t{ty[y].i0} * grid_ + tx[x].i1) * kHidden;
-      const float* p10 = positions_.data() +
-                         (std::size_t{ty[y].i1} * grid_ + tx[x].i0) * kHidden;
-      const float* p11 = positions_.data() +
-                         (std::size_t{ty[y].i1} * grid_ + tx[x].i1) * kHidden;
-      float* out = pos.data() + (std::size_t{y} * gw + x) * kHidden;
-      for (std::uint32_t d = 0; d < kHidden; ++d) {
-        out[d] = ty[y].l0 * (tx[x].l0 * p00[d] + tx[x].l1 * p01[d]) +
-                 ty[y].l1 * (tx[x].l0 * p10[d] + tx[x].l1 * p11[d]);
-      }
-    }
-  }
+  // An image takes whole tiles of rows; its last patch fills the last one.
+  std::vector<vision::PatchPosition> order;
+  order.reserve(vision::PaddedRows(gh * gw));
+  for (std::uint32_t y = 0; y < gh; y += kMerge)
+    for (std::uint32_t x = 0; x < gw; x += kMerge)
+      for (std::uint32_t i = 0; i < 4; ++i)
+        order.push_back({static_cast<std::uint16_t>(y + i / 2),
+                         static_cast<std::uint16_t>(x + i % 2)});
+  order.resize(vision::PaddedRows(gh * gw), order.back());
+  const auto total = static_cast<std::uint32_t>(order.size());
+  const std::uint32_t merged_total = vision::PaddedRows(total / 4);
+  // The feed-forward layers take the rows in parts, whose activations stay in
+  // the 32 MiB last-level cache.
+  constexpr std::uint32_t kPartRows = 2048;
+  const std::uint32_t parts = std::max(1U, (total + kPartRows / 2) / kPartRows);
+  const std::uint32_t part = vision::PaddedRows((total + parts - 1) / parts);
 
-  // Binary16 attention operands, in floats.
-  const std::uint64_t packed =
-      std::uint64_t{kHeads} * 80 * hy4_vis_attn_padded(n) / 2;
-  Buffer in, x, t, q, k, v, ffn, qh, kh, vt, m1, m2, out, xh;
-  const std::uint64_t rows = std::uint64_t{n} * kHidden;
-  if (!in.Allocate(std::uint64_t{n} * kPatchValues, error) ||
-      !x.Allocate(rows, error) || !t.Allocate(rows, error) ||
-      !q.Allocate(rows, error) || !k.Allocate(rows, error) ||
-      !v.Allocate(rows, error) ||
-      !ffn.Allocate(std::uint64_t{n} * kFfn, error) ||
-      !qh.Allocate(packed, error) || !kh.Allocate(packed, error) ||
-      !vt.Allocate(packed, error) ||
-      !xh.Allocate((std::uint64_t{n} * kFfn + 1) / 2, error) ||
-      !m1.Allocate(std::uint64_t{merged} * 4 * kHidden, error) ||
-      !m2.Allocate(std::uint64_t{merged} * out_width_, error) ||
-      !out.Allocate(std::uint64_t{oh} * (ow + 1) * out_width_, error)) {
+  // Kernels may read past the last tile, but use none of it.
+  Layout layout(4096, 4096);
+  const std::size_t pixel_bytes = std::size_t{width} * height * 3;
+  const std::size_t order_bytes = order.size() * sizeof(order[0]);
+  const auto pixels_at = layout.Add(pixel_bytes);
+  const auto order_at = layout.Add(order_bytes);
+  const std::size_t upload_bytes = layout.bytes();
+  const auto hidden_at =
+      layout.Add(std::size_t{total} * kHidden * sizeof(float));
+  // Normalized rows, or the attention's output.
+  const auto packed_at =
+      layout.Add(std::size_t{std::max(total, merged_total * 4)} * kHidden * 2);
+  // Queries, keys and values, or activations.
+  const auto wide_at = layout.Add(
+      std::max(3 * kHeads * vision::HeadBytes(total),
+               std::max(std::size_t{part} * vision::PaddedChannels(kFfn),
+                        std::size_t{merged_total} * kMergeHidden) *
+                   2));
+  Buffer upload, scratch, out;
+  if (!upload.AllocateHost(upload_bytes, error) ||
+      !scratch.Allocate(layout.bytes(), error) ||
+      !out.Allocate(std::size_t{oh} * (ow + 1) * out_width_ * sizeof(float),
+                    error)) {
     return nullptr;
   }
-  // Every GEMM reads its input from h as binary16, written by the step before
-  // it: rounded where an FP32 copy was converted before.
-  auto* h = reinterpret_cast<std::uint16_t*>(xh.data);
-  VisionGemm& g = *gemm_;
-  const auto run = [&]() -> bool {
-    if (hipMemcpyAsync(in.data, patches.data(), patches.size() * sizeof(float),
-                       hipMemcpyHostToDevice, st) != hipSuccess ||
-        hipMemcpyAsync(t.data, pos.data(), pos.size() * sizeof(float),
-                       hipMemcpyHostToDevice, st) != hipSuccess) {
-      return Fail(error, "hy4 vision: upload failed");
-    }
-    // x = patches W^T + b + positions.
-    HY4V_CHECK(
-        hy4_vis_to_half(in.data, h, std::uint64_t{n} * kPatchValues, st));
-    if (!g.Run(patch_w_, h, x.data, patch_b_, t.data, n, kHidden, kPatchValues,
-               error)) {
-      return false;
-    }
+  std::memcpy(upload.As<std::byte>(pixels_at), rgb, pixel_bytes);
+  std::memcpy(upload.As<std::byte>(order_at), order.data(), order_bytes);
+  auto* const h = scratch.As<float>(hidden_at);
+  auto* const x = scratch.As<std::uint16_t>(packed_at);
+  auto* const y = scratch.As<std::uint16_t>(wide_at);
+  const vision::Rows all{0, total, total};
 
-    const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-    for (const Layer& l : layers_) {
-      HY4V_CHECK(hy4_vis_layer_norm_half(x.data, l.ln1_w, l.ln1_b, h, n,
-                                         kHidden, kNormEps, st));
-      if (!g.Run(l.q_w, h, q.data, l.q_b, nullptr, n, kHidden, kHidden,
-                 error) ||
-          !g.Run(l.k_w, h, k.data, l.k_b, nullptr, n, kHidden, kHidden,
-                 error) ||
-          !g.Run(l.v_w, h, v.data, l.v_b, nullptr, n, kHidden, kHidden,
-                 error)) {
-        return false;
-      }
-      HY4V_CHECK(hy4_vis_attention(
-          q.data, k.data, v.data, scale, reinterpret_cast<uint16_t*>(qh.data),
-          reinterpret_cast<uint16_t*>(kh.data),
-          reinterpret_cast<uint16_t*>(vt.data), h, n, st));
-      if (!g.Run(l.o_w, h, x.data, l.o_b, x.data, n, kHidden, kHidden, error))
-        return false;
-
-      HY4V_CHECK(hy4_vis_layer_norm_half(x.data, l.ln2_w, l.ln2_b, h, n,
-                                         kHidden, kNormEps, st));
-      if (!g.Run(l.up_w, h, ffn.data, l.up_b, nullptr, n, kFfn, kHidden,
-                 error)) {
-        return false;
-      }
-      HY4V_CHECK(hy4_vis_gelu_half(ffn.data, h, std::uint64_t{n} * kFfn, st));
-      if (!g.Run(l.down_w, h, x.data, l.down_b, x.data, n, kHidden, kFfn,
-                 error)) {
-        return false;
+  bool ok = Check("image upload",
+                  hipMemcpyAsync(scratch.data, upload.data, upload_bytes,
+                                 hipMemcpyHostToDevice, st),
+                  error);
+  if (ok) {
+    // As torch's interpolate with scale_factor (side + 0.1) / grid.
+    const auto scale = [&](std::uint32_t side) {
+      return static_cast<float>(grid_ / (static_cast<double>(side) + 0.1));
+    };
+    vision::LaunchPatches(
+        scratch.As<std::uint8_t>(pixels_at), patch_.weight, patch_.bias,
+        {positions_, grid_, scale(gh), scale(gw)},
+        scratch.As<vision::PatchPosition>(order_at), h, gh, gw, st);
+    const auto norm = [](const Norm& n) {
+      return vision::Norm{n.weight, n.bias};
+    };
+    vision::LaunchNorm(h, norm(layers_[0].attention_norm), x, all, st);
+    for (std::uint32_t i = 0; i < kLayers; ++i) {
+      const Layer& l = layers_[i];
+      vision::LaunchQkv(l.qkv.weight, l.qkv.bias, x, y, total, st);
+      vision::LaunchAttention(y, x, {0, gh * gw, total}, st);
+      for (std::uint32_t first = 0; first < total; first += part) {
+        const std::uint32_t rows = std::min(part, total - first);
+        const vision::Rows of_all{first, rows, total}, own{0, rows, rows};
+        vision::LaunchResidual(l.out.weight, l.out.bias, x, of_all, h, first,
+                               kHidden, st);
+        vision::LaunchNorm(h, norm(l.ffn_norm), x, of_all, st);
+        vision::LaunchActivated(l.up.weight, l.up.bias, x, of_all, y, kFfn,
+                                kHidden, st);
+        vision::LaunchResidual(l.down.weight, l.down.bias, y, own, h, first,
+                               kFfn, st);
+        if (i + 1 < kLayers)
+          vision::LaunchNorm(h, norm(layers_[i + 1].attention_norm), x, of_all,
+                             st);
       }
     }
-
     // Merger: RMSNorm, the 2x2 convolution, GELU, the 1x1 convolution, and a
     // newline after every merged row.
-    HY4V_CHECK(hy4_rms_norm(x.data, merge_norm_, t.data, n, kHidden, kHidden,
-                            kNormEps, st));
-    HY4V_CHECK(hy4_vis_merge_gather(t.data, gh, gw, kHidden, ffn.data, st));
-    HY4V_CHECK(hy4_vis_to_half(ffn.data, h, std::uint64_t{n} * kHidden, st));
-    if (!g.Run(merge_w_, h, m1.data, merge_b_, nullptr, merged, 4 * kHidden,
-               4 * kHidden, error)) {
-      return false;
-    }
-    HY4V_CHECK(
-        hy4_vis_gelu_half(m1.data, h, std::uint64_t{merged} * 4 * kHidden, st));
-    if (!g.Run(proj_w_, h, m2.data, proj_b_, nullptr, merged, out_width_,
-               4 * kHidden, error)) {
-      return false;
-    }
-    HY4V_CHECK(
-        hy4_vis_newline(m2.data, newline_, out.data, oh, ow, out_width_, st));
-    const hipError_t status = hipStreamSynchronize(st);
-    if (status != hipSuccess)
-      return Fail(error, HipError("encode", status));
-    return true;
-  };
-  if (!run()) {
-    (void)hipStreamSynchronize(st);
-    return nullptr;
+    vision::LaunchNorm(h, {merge_norm_, nullptr}, x, all, st);
+    const vision::Rows cells{0, merged, merged_total};
+    vision::LaunchActivated(merge_.weight, merge_.bias, x, cells, y,
+                            kMergeHidden, kMergeHidden, st);
+    vision::LaunchLines(project_.weight, project_.bias, newline_, y, cells,
+                        out.As<float>(), out_width_, kMergeHidden, ow, st);
+    ok = Check("encode", hipGetLastError(), error);
   }
+  const hipError_t status = hipStreamSynchronize(st);
+  if (!ok || !Check("encode", status, error))
+    return nullptr;
   auto result =
-      std::make_shared<DeviceRows>(out.data, oh * (ow + 1), out_width_);
+      std::make_shared<DeviceRows>(out.As<float>(), oh * (ow + 1), out_width_);
   out.data = nullptr;
   return result;
 }

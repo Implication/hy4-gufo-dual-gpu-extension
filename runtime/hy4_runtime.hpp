@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "exl3/rocm/exl3.hpp"
+#include "halotq/rocm/halotq.hpp"
 #include "runtime/hy4_config.hpp"
 
 namespace gufo::models::hy4_flash {
@@ -28,15 +29,32 @@ class EngramReader;
 
 /// Synthetic tensor type for EXL3 trellis matrices (outside ggml_type range).
 inline constexpr int kTypeExl3 = 1000;
+/// Synthetic tensor type for HaloTQ trellis matrices (outside ggml_type range).
+inline constexpr int kTypeHaloTq = 1001;
 
-/// A resident weight: device bytes, ggml type (or kTypeExl3) and dimensions.
+/// Activation tap points for calibration Hessian & MoE input capture.
+enum class CalibPoint {
+  kAttnIn,
+  kWqAOut,
+  kWoInHalf,
+  kFfnIn,
+  kL0DownHalf,
+  kShexpDownHalf,
+  kMoeLatent,
+  kRoutedUpHalf,
+  kHeadIn,
+};
+
+/// A resident weight: device bytes, ggml type (or kTypeExl3/kTypeHaloTq) and dimensions.
 struct Tensor {
   const void* data = nullptr;
   int type = 0;
   std::vector<std::uint64_t> dims;
   exl3::rocm::Exl3Weights exl3{};
+  halotq::rocm::HaloTqWeights halotq{};
   [[nodiscard]] explicit operator bool() const {
-    return data != nullptr || (type == kTypeExl3 && exl3.tiles != nullptr);
+    return data != nullptr || (type == kTypeExl3 && exl3.tiles != nullptr) ||
+           (type == kTypeHaloTq && halotq.codes != nullptr);
   }
   [[nodiscard]] const float* f32() const { return static_cast<const float*>(data); }
 };
@@ -139,6 +157,8 @@ public:
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
   /// SHA-256 hex identity of an EXL3 pack (empty for GGUF models).
   [[nodiscard]] std::string Exl3Identity() const;
+  /// Content-bound SHA-256 hex identity of a HaloTQ pack (empty for non-HaloTQ).
+  [[nodiscard]] std::string HaloTqIdentity() const { return halotq_identity_; }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(std::uint32_t max_context,
                                                        std::string* error);
@@ -187,6 +207,9 @@ private:
   static std::unique_ptr<Model> LoadExl3(const std::string& dir_path,
                                          std::string* error,
                                          std::uint32_t max_context);
+  static std::unique_ptr<Model> LoadHaloTq(const std::string& dir_path,
+                                           std::string* error,
+                                           std::uint32_t max_context);
   bool AllocScratch(std::string* error);
   bool RouterToBf16(std::string* error);
   // Builds head_ for a BF16 LM head, unless HY4_HEAD_SCREEN=0.
@@ -211,6 +234,8 @@ private:
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
+  halotq::rocm::HaloTqScratch halotq_scratch_{}; // shared HaloTQ scratch
+  std::string halotq_identity_;                  // content-bound SHA-256 identity
   std::unique_ptr<EngramReader>
       engram_reader_;  // FP8, Q5_0 or EXL3 rows, direct reads
   int engram_type_ = 0;
@@ -421,6 +446,16 @@ public:
     probe_user_ = user;
   }
 
+  /// Optional calibration tap during batched prompt passes.
+  using CalibTap = void (*)(void* user, int layer, CalibPoint point,
+                            const void* data, const std::int32_t* ids,
+                            const float* route_w, std::uint32_t rows,
+                            std::uint32_t cols, hipStream_t stream);
+  void SetCalibTap(CalibTap tap, void* user) {
+    calib_tap_ = tap;
+    calib_user_ = user;
+  }
+
 private:
   friend class Model;
   Session(Model* model, std::uint32_t max_context) : model_(model), max_context_(max_context) {}
@@ -541,6 +576,8 @@ private:
   double engram_seconds_ = 0.0;
   LayerProbe probe_ = nullptr;
   void* probe_user_ = nullptr;
+  CalibTap calib_tap_ = nullptr;
+  void* calib_user_ = nullptr;
 };
 
 }  // namespace gufo::models::hy4_flash

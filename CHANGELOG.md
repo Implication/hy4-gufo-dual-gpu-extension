@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.7.0 (2026-12-30)
+
+- **HaloTQ:** a new [weight format](https://github.com/franzmoca/HaloTQ) made for Strix Halo. `gufo serve llm` loads a HaloTQ directory with its Engram GGUF,
+  tested on Hy4.1 Flash with chat, reasoning, images, the prompt cache and DFly2.1. The 4.0 bpw build takes 75.4 GiB and
+  decodes at 25.5 tok/s without a drafter, against 20.8 for `Q4_K_M` (E105 to E110, E116).
+- **HaloTQ loading:** settings come from `config.json` and a 0.5 MB `engram_index.safetensors`, so no GGUF of the model is
+  needed (E121).
+- **HaloTQ drafting:** verify passes give exactly the logits of one-token decoding, so greedy replies are the same with and
+  without a drafter (E120).
+- **HaloTQ decoding:** 1.6 to 1.8% faster with DFly2.1 and 0.8% without a drafter, from fused attention gate and expert
+  kernels (E127).
+- **Drafting on every format:** 5 to 11% faster on HaloTQ and `Q4_K_M` at temperature 0.9 and 2 to 10% on EXL3, with the same replies.
+  The drafter now guesses with the target's own sampling noise and stops sooner when unsure, more so from three
+  users on. The pause after rejected drafts is off for drafters with a confidence head (E122).
+- **Sampling without a screened head (EXL3):** draws with the same noise as BF16 heads, so the drafter can share it: 5% faster for one
+  user on prose, on top of the above. The odds don't change, but a seed gives another reply than in 0.6.0 (E123).
+- **Seeded replies with several users:** a request without `top_k`, `top_p` or `min_p` on a BF16 head could change its reply when
+  another prompt arrived, as its next token was then drawn by another method. Both draw alike now (E122).
+- **EXL3 with a drafter:** rounds take 5 to 9% less time on Hy4.1 4 bpw. Two dense kernels no longer spill registers and are 3
+  to 4 times faster in passes of 4 to 16 tokens (E111). With 4 users writing different texts on Hy4.1 the drafter
+  does not slow EXL3 down (51.9 tok/s, 50.8 without it); Hy4 with `DFly2-B6` was not measured again.
+- **EXL3 prefill:** faster, mostly on short prompts (E111 to E113).
+- **Sampling with `top_k` or `min_p`:** BF16 heads no longer fall back to the full LM head on most tokens: 5.6% faster on
+  HaloTQ at `top_k` 40 without a drafter (E115).
+- **Sampling with `top_p` and other filters:** `top_p` alone or with `min_p` usually avoids the full LM head now: 5 to 6% faster on
+  HaloTQ without a drafter. The drafter shares the sampling noise with filters too: 5 to 9% faster with DFly2.1 at temperature
+  0.7. EXL3 filters on the GPU (E128).
+- **Seeds with filters:** a request with `top_k`, `top_p` or `min_p` and a fixed seed gives another reply than in 0.6.0. The odds
+  don't change (E128).
+- **Logprobs:** asking for them no longer changes the reply of a sampled request with a fixed seed (E128).
+- **Counting tokens:** `/v1/messages/count_tokens` sizes prompts with images that exceed the context instead of refusing them.
+- **Prefill on every format:** faster hyper-connection kernels, `pp2048` 1.5% faster on HaloTQ (E117).
+- **HaloTQ prefill:** 8 to 10% faster at every prompt length, 1,074 tok/s at `pp2048` instead of 985. `Q4_K_M` gains 4 to 6% and
+  EXL3 1 to 2%. Some values round differently, so a greedy reply can differ from earlier builds; perplexity does not change (E129).
+- **HaloTQ after a prompt-cache restore:** a prompt whose last pass had 16 tokens or fewer could get slightly different logits than when
+  served cold. They are identical now (E129).
+- **Reading weights ahead:** a lighter kernel takes 1.3% less time per token on HaloTQ without a drafter, 1.5% on EXL3 and 0.6% on
+  `Q4_K_M` (E124). Passes of up to eight tokens now read ahead too: with DFly2.1, HaloTQ decodes about 2% faster (E125).
+- **Images:** encode 1.6 to 1.9 times faster from 352×320 up (2048² in 1.2 s instead of 2.0 s), and slightly closer to the
+  FP64 reference. The vision sidecar also loads faster (E126).
+- **Tools:** `hy4_eval_probe` can write KL per token.
+- **Gufo:** pinned to `0b11fe10`, 122 commits after v0.45.0.
+
 ## 0.6.0 (2026-12-25)
 
 Built on Gufo v0.45.0; needs extension API 0.3.93 or later.

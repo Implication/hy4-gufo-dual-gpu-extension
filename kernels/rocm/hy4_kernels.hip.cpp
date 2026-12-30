@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <climits>
 
+#include "hy4_gumbel.h"
+
 namespace {
 
 constexpr int kBlock = 256;
@@ -234,9 +236,10 @@ __global__ void HcMix(const float* h, const float* fn, float* partial, uint32_t 
 // token groups).
 template<uint32_t T, uint32_t NM, bool kPost = false>
 __global__ void __launch_bounds__(kBlock)
-    HcMixTokens(float* h, const float* fn, float* partial, uint32_t flat,
-                uint32_t n, const float* y = nullptr,
-                const float* post = nullptr, uint32_t hc = 0,
+    HcMixTokens(float* __restrict__ h, const float* __restrict__ fn,
+                float* __restrict__ partial, uint32_t flat, uint32_t n,
+                const float* __restrict__ y = nullptr,
+                const float* __restrict__ post = nullptr, uint32_t hc = 0,
                 uint32_t dim = 0) {
   constexpr uint32_t kValues = T * (NM + 1);
   __shared__ float scratch[kValues][kBlock / 32];
@@ -246,20 +249,47 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t lo = blockIdx.x * per;
   const uint32_t hi = min(flat, lo + per);
   float mix[T][NM + 1] = {};  // [NM] is the sum of squares
+  const bool fast_slice =
+      kPost && per == kBlock && (dim & (kBlock - 1)) == 0 && dim != 0;
+  const uint32_t fast_sps = fast_slice ? (dim / kBlock) : 1u;
+  const uint32_t fast_stream = fast_slice ? (blockIdx.x / fast_sps) : 0u;
+  const uint32_t fast_col0 =
+      fast_slice ? (blockIdx.x - fast_stream * fast_sps) * kBlock : 0u;
   for (uint32_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
     float f[NM];
 #pragma unroll
     for (uint32_t m = 0; m < NM; ++m)
       f[m] = fn[(uint64_t)m * flat + i];
+    uint32_t stream = 0, col = 0;
+    if constexpr (kPost) {
+      if (fast_slice) {
+        stream = fast_stream;
+        col = fast_col0 + threadIdx.x;
+      } else {
+        stream = i / dim;
+        col = i - stream * dim;
+      }
+    }
+    float hv[T], yv[T], pv[T];
+#pragma unroll
+    for (uint32_t tt = 0; tt < T; ++tt) {
+      if (tt < nt) {
+        const uint32_t t = t0 + tt;
+        hv[tt] = h[(uint64_t)t * flat + i];
+        if constexpr (kPost) {
+          yv[tt] = y[(uint64_t)t * dim + col];
+          pv[tt] = post[(uint64_t)t * hc + stream];
+        }
+      }
+    }
 #pragma unroll
     for (uint32_t tt = 0; tt < T; ++tt) {
       if (tt >= nt)
         break;
-      float v = h[(uint64_t)(t0 + tt) * flat + i];
+      float v = hv[tt];
       if constexpr (kPost) {
-        const uint32_t t = t0 + tt, stream = i / dim;
-        v = v + y[(uint64_t)t * dim + (i - stream * dim)] *
-                    post[(uint64_t)t * hc + stream];
+        const uint32_t t = t0 + tt;
+        v = v + yv[tt] * pv[tt];
         h[(uint64_t)t * flat + i] = v;
       }
       mix[tt][NM] += v * v;
@@ -285,8 +315,10 @@ __global__ void __launch_bounds__(kBlock)
     if (tt >= nt)
       continue;
     float total = 0.0f;
-    for (uint32_t w = 0; w < warps; ++w)
-      total += scratch[j][w];
+#pragma unroll
+    for (uint32_t w = 0; w < kBlock / 32; ++w)
+      if (w < warps)
+        total += scratch[j][w];
     partial[((uint64_t)(t0 + tt) * kHcSlices + blockIdx.x) * (kHcMaxMix + 1) +
             m] = total;
   }
@@ -521,11 +553,14 @@ __global__ void __launch_bounds__(kBlock)
 
 template<uint32_t HC, uint32_t kPer>
 __global__ void __launch_bounds__(kBlock)
-    HcApplyNormFast(const float* h, const float* partial, const float* scale,
-                    const float* base, float* x, float* out,
-                    const float* weight, float* post, uint32_t dim, float eps,
+    HcApplyNormFast(const float* __restrict__ h,
+                    const float* __restrict__ partial,
+                    const float* __restrict__ scale,
+                    const float* __restrict__ base, float* __restrict__ x,
+                    float* __restrict__ out, const float* __restrict__ weight,
+                    float* __restrict__ post, uint32_t dim, float eps,
                     float hc_eps, float magnitude,
-                    _Float16* out_half = nullptr) {
+                    _Float16* __restrict__ out_half = nullptr) {
   __shared__ float mix_s[kHcMaxMix + 1];
   __shared__ float pre_s[HC];
   __shared__ float scratch[32];
@@ -558,23 +593,29 @@ __global__ void __launch_bounds__(kBlock)
   float* xt = x ? x + (uint64_t)t * dim : nullptr;
   float xv[kPer];
 #pragma unroll
-  for (uint32_t r = 0; r < kPer; ++r) {
-    const uint32_t c = threadIdx.x + r * kBlock;
-    float acc = 0.0f;
-    if (c < dim) {
+  for (uint32_t r = 0; r < kPer; ++r)
+    xv[r] = 0.0f;
 #pragma unroll
-      for (uint32_t i = 0; i < HC; ++i)
-        acc += ht[(uint64_t)i * dim + c] * pre[i];
-      if (xt)
-        xt[c] = acc;
+  for (uint32_t i = 0; i < HC; ++i) {
+    const float p = pre[i];
+    const float* hs = ht + (uint64_t)i * dim;
+#pragma unroll
+    for (uint32_t r = 0; r < kPer; ++r) {
+      const uint32_t c = threadIdx.x + r * kBlock;
+      if (c < dim)
+        xv[r] += hs[c] * p;
     }
-    xv[r] = acc;
   }
   float ss = 0.0f;
 #pragma unroll
-  for (uint32_t r = 0; r < kPer; ++r)
-    if (threadIdx.x + r * kBlock < dim)
+  for (uint32_t r = 0; r < kPer; ++r) {
+    const uint32_t c = threadIdx.x + r * kBlock;
+    if (c < dim) {
+      if (xt)
+        xt[c] = xv[r];
       ss += xv[r] * xv[r];
+    }
+  }
   ss = BlockSum(ss, scratch);
   const float rscale = rsqrtf(ss / (float)dim + eps);
   float* yt = out ? out + (uint64_t)t * dim : nullptr;
@@ -1030,10 +1071,13 @@ __global__ void __launch_bounds__(kWaves * 32)
     GemvQ8_0PairRows(const uint8_t* __restrict__ w1,
                      const uint8_t* __restrict__ w2,
                      const float* __restrict__ x, float* __restrict__ y,
-                     uint32_t m, uint32_t k, uint32_t nt) {
+                     uint32_t m, uint32_t k, uint32_t n) {
   const uint32_t which = blockIdx.y;
-  GemvQ8_0RowsBody<kWaves, kCols>(which ? w2 : w1, x, y + (which ? m : 0), m, k,
-                                  nt, 0, k, 0, 2ull * m, 0);
+  const uint32_t t0 = blockIdx.z * kCols;
+  const uint32_t nt = n - t0 < kCols ? n - t0 : kCols;
+  GemvQ8_0RowsBody<kWaves, kCols>(which ? w2 : w1, x + (uint64_t)t0 * k,
+                                  y + (uint64_t)t0 * 2 * m + (which ? m : 0), m,
+                                  k, nt, 0, k, 0, 2ull * m, 0);
 }
 
 // --------------------------------------------------------------------- rope
@@ -1042,6 +1086,15 @@ __global__ void __launch_bounds__(kWaves * 32)
 // the height position when i % 3 == 1 and the width one when i % 3 == 2, for
 // i < 30, else the temporal one. Without `pos_hw` every pair takes `pos`.
 // Rotates pair i of token t's row in place; dst, if given, gets a copy.
+__device__ __forceinline__ float2 RopeRotate(float x0, float x1, int32_t p,
+                                             uint32_t i, uint32_t n_rot,
+                                             float base) {
+  const float theta = (float)p * powf(base, -2.0f * (float)i / (float)n_rot);
+  float s, c;
+  sincosf(theta, &s, &c);
+  return make_float2(fmaf(x0, c, -(x1 * s)), fmaf(x0, s, x1 * c));
+}
+
 __device__ __forceinline__ void RopePair(float* row, float* dst,
                                          const int32_t* pos,
                                          const int32_t* pos_hw, uint32_t t,
@@ -1050,18 +1103,12 @@ __device__ __forceinline__ void RopePair(float* row, float* dst,
   int32_t p = pos[t];
   if (pos_hw != nullptr && i < 30 && i % 3 != 0)
     p = pos_hw[2 * t + (i % 3 - 1)];
-  const float theta = (float)p * powf(base, -2.0f * (float)i / (float)n_rot);
-  float s, c;
-  sincosf(theta, &s, &c);
-  const float x0 = row[2 * i];
-  const float x1 = row[2 * i + 1];
-  const float y0 = x0 * c - x1 * s;
-  const float y1 = x0 * s + x1 * c;
-  row[2 * i] = y0;
-  row[2 * i + 1] = y1;
+  const float2 y = RopeRotate(row[2 * i], row[2 * i + 1], p, i, n_rot, base);
+  row[2 * i] = y.x;
+  row[2 * i + 1] = y.y;
   if (dst) {
-    dst[2 * i] = y0;
-    dst[2 * i + 1] = y1;
+    dst[2 * i] = y.x;
+    dst[2 * i + 1] = y.y;
   }
 }
 
@@ -1740,6 +1787,103 @@ __global__ void AddBiasRows(float* x, const float* bias, uint32_t rows_per_token
 // ---------------------------------------------------------------- routing
 
 // One block per token, n_experts <= blockDim.x * 4.
+// One warp (32 lanes) per token for n_experts <= 512, k <= 32: all scores stay
+// in registers (16 experts/lane), zero LDS, zero workgroup barriers, bit-exact
+// lowest-index tie-breaking and NaN fallback matching Route().
+template<uint32_t kPer>
+__global__ void RouteWarp(const float* __restrict__ logits,
+                          const float* __restrict__ bias,
+                          int32_t* __restrict__ ids,
+                          float* __restrict__ weights, uint32_t n,
+                          uint32_t n_experts, uint32_t k, int norm,
+                          float scale) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (t >= n)
+    return;
+  const float* lrow = logits + (uint64_t)t * n_experts;
+  float prob[kPer];
+  float sel[kPer];
+  uint32_t alive = 0u;
+#pragma unroll
+  for (uint32_t r = 0; r < kPer; ++r) {
+    const uint32_t e = lane + r * 32u;
+    if (e < n_experts) {
+      const float p = Sigmoid(lrow[e]);
+      prob[r] = p;
+      sel[r] = p + (bias ? bias[e] : 0.0f);
+      alive |= (1u << r);
+    } else {
+      prob[r] = 0.0f;
+      sel[r] = -INFINITY;
+    }
+  }
+  float sum = 0.0f;
+  int32_t my_id = 0;
+  float my_w = 0.0f;
+  for (uint32_t s = 0; s < k; ++s) {
+    float best = -INFINITY;
+    int32_t best_e = -1;
+#pragma unroll
+    for (uint32_t r = 0; r < kPer; ++r) {
+      if (alive & (1u << r)) {
+        const float v = sel[r];
+        if (!isnan(v)) {
+          const int32_t e = (int32_t)(lane + r * 32u);
+          if (best_e < 0 || v > best || (v == best && e < best_e)) {
+            best = v;
+            best_e = e;
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ob = __shfl_xor(best, o);
+      const int32_t oe = __shfl_xor(best_e, o);
+      if (oe >= 0 && (best_e < 0 || ob > best || (ob == best && oe < best_e))) {
+        best = ob;
+        best_e = oe;
+      }
+    }
+    if (best_e < 0) {
+      const uint32_t fb = s % n_experts;
+      if ((fb & 31u) == lane)
+        alive &= ~(1u << (fb >> 5));
+      if (lane == s) {
+        my_id = (int32_t)fb;
+        my_w = 0.0f;
+      }
+    } else {
+      const uint32_t win_lane = (uint32_t)best_e & 31u;
+      const uint32_t win_r = (uint32_t)best_e >> 5;
+      float wp = 0.0f;
+      if (lane == win_lane) {
+#pragma unroll
+        for (uint32_t r = 0; r < kPer; ++r) {
+          if (r == win_r)
+            wp = prob[r];
+        }
+        alive &= ~(1u << win_r);
+      }
+      wp = __shfl(wp, (int)win_lane);
+      const float pe = isfinite(wp) ? wp : 0.0f;
+      sum += pe;
+      if (lane == s) {
+        my_id = best_e;
+        my_w = pe;
+      }
+    }
+  }
+  if (lane < k) {
+    float w = isfinite(my_w) ? my_w : 0.0f;
+    if (norm)
+      w /= fmaxf(sum, 6.103515625e-5f);
+    ids[(uint64_t)t * k + lane] = my_id;
+    weights[(uint64_t)t * k + lane] = w * scale;
+  }
+}
+
 __global__ void Route(const float* logits, const float* bias, int32_t* ids, float* weights, uint32_t n_experts,
                       uint32_t k, int norm, float scale) {
   extern __shared__ float rs[];
@@ -1765,17 +1909,30 @@ __global__ void Route(const float* logits, const float* bias, int32_t* ids, floa
       if (sel[e] == best) atomicMax(&picked, (int32_t)(n_experts - 1 - e));  // lowest index wins
     }
     __syncthreads();
-    const int32_t e = (int32_t)n_experts - 1 - picked;
-    if (threadIdx.x == 0) {
-      ids[(uint64_t)t * k + s] = e;
-      weights[(uint64_t)t * k + s] = prob[e];
-      sel[e] = -INFINITY;
+    const int32_t raw_e = (picked >= 0) ? ((int32_t)n_experts - 1 - picked) : -1;
+    if (raw_e < 0 || (uint32_t)raw_e >= n_experts) {
+      // All-NaN or otherwise unselectable scores: emit a defined in-range expert ID
+      // with zero routing weight so downstream kernels never access out of bounds.
+      const int32_t fallback_e = (int32_t)(s % n_experts);
+      if (threadIdx.x == 0) {
+        ids[(uint64_t)t * k + s] = fallback_e;
+        weights[(uint64_t)t * k + s] = 0.0f;
+        sel[fallback_e] = -INFINITY;
+      }
+    } else {
+      const float pe = isfinite(prob[raw_e]) ? prob[raw_e] : 0.0f;
+      if (threadIdx.x == 0) {
+        ids[(uint64_t)t * k + s] = raw_e;
+        weights[(uint64_t)t * k + s] = pe;
+        sel[raw_e] = -INFINITY;
+      }
+      sum += pe;
     }
-    sum += prob[e];
     __syncthreads();
   }
   if (threadIdx.x < k) {
     float w = weights[(uint64_t)t * k + threadIdx.x];
+    if (!isfinite(w)) w = 0.0f;
     if (norm) w /= fmaxf(sum, 6.103515625e-5f);
     weights[(uint64_t)t * k + threadIdx.x] = w * scale;
   }
@@ -2329,6 +2486,146 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+using Bf16Vec16 = __attribute__((__vector_size__(16 * sizeof(short)))) short;
+using F32Vec8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+__device__ __forceinline__ short RoundF32ToBf16(float f) {
+  uint32_t u = __float_as_uint(f);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<short>(u >> 16);
+}
+
+__device__ __forceinline__ float WidenedBf16(short b) {
+  return __uint_as_float(static_cast<uint32_t>(static_cast<uint16_t>(b)) << 16);
+}
+
+// 2-pass (hi + lo) BF16 WMMA GEMM: splits FP32 x into bf16_hi + bf16_lo with
+// separate FP32 accumulators (~16-bit mantissa precision), 64 tokens x 128
+// rows, 256 threads (20.5 KiB LDS -> up to 3 blocks/CU on gfx1151).
+__global__ void __launch_bounds__(256, 2)
+    GemmNtBf16Wmma2Pass(const float* __restrict__ x,
+                        const uint16_t* __restrict__ w, float* __restrict__ y,
+                        uint32_t n, uint32_t m, uint32_t k) {
+  constexpr int kPitch = 40;
+  __shared__ __align__(16) short s_xhi[64][kPitch];
+  __shared__ __align__(16) short s_xlo[64][kPitch];
+  __shared__ __align__(16) short s_w[128][kPitch];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5;
+  const uint32_t lane = tid & 31;
+  const uint32_t l16 = lane & 15;
+  const uint32_t half = lane >> 4;
+  const uint32_t mw = wave & 1;
+  const uint32_t nw = wave >> 1;
+  const uint32_t t0 = blockIdx.y * 64;
+  const uint32_t r0 = blockIdx.x * 128;
+
+  const uint32_t xr = tid >> 2;
+  const uint32_t xc = (tid & 3) * 8;
+  const uint32_t wr = tid >> 1;
+  const uint32_t wc = (tid & 1) * 16;
+  const float* xp =
+      (t0 + xr < n) ? (x + (uint64_t)(t0 + xr) * k + xc) : nullptr;
+  const uint16_t* wp =
+      (r0 + wr < m) ? (w + (uint64_t)(r0 + wr) * k + wc) : nullptr;
+
+  float4 xf0 =
+      xp ? *reinterpret_cast<const float4*>(xp) : make_float4(0, 0, 0, 0);
+  float4 xf1 =
+      xp ? *reinterpret_cast<const float4*>(xp + 4) : make_float4(0, 0, 0, 0);
+  uint4 wv0 = wp ? *reinterpret_cast<const uint4*>(wp) : make_uint4(0, 0, 0, 0);
+  uint4 wv1 =
+      wp ? *reinterpret_cast<const uint4*>(wp + 8) : make_uint4(0, 0, 0, 0);
+
+  F32Vec8 acc[2][2] = {};
+  F32Vec8 accl[2][2] = {};
+  const uint32_t steps = k / 32;
+  for (uint32_t s = 0; s < steps; ++s) {
+    const float fv[8] = {xf0.x, xf0.y, xf0.z, xf0.w,
+                         xf1.x, xf1.y, xf1.z, xf1.w};
+    short hi8[8], lo8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      hi8[i] = RoundF32ToBf16(fv[i]);
+      lo8[i] = RoundF32ToBf16(fv[i] - WidenedBf16(hi8[i]));
+    }
+    *reinterpret_cast<uint4*>(&s_xhi[xr][xc]) =
+        *reinterpret_cast<const uint4*>(hi8);
+    *reinterpret_cast<uint4*>(&s_xlo[xr][xc]) =
+        *reinterpret_cast<const uint4*>(lo8);
+    *reinterpret_cast<uint4*>(&s_w[wr][wc]) = wv0;
+    *reinterpret_cast<uint4*>(&s_w[wr][wc + 8]) = wv1;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+    if (s + 1 < steps) {
+      const uint32_t c0 = (s + 1) * 32;
+      xf0 = xp ? *reinterpret_cast<const float4*>(xp + c0)
+               : make_float4(0, 0, 0, 0);
+      xf1 = xp ? *reinterpret_cast<const float4*>(xp + c0 + 4)
+               : make_float4(0, 0, 0, 0);
+      wv0 = wp ? *reinterpret_cast<const uint4*>(wp + c0)
+               : make_uint4(0, 0, 0, 0);
+      wv1 = wp ? *reinterpret_cast<const uint4*>(wp + c0 + 8)
+               : make_uint4(0, 0, 0, 0);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int kk = ks * 16;
+      const Bf16Vec16 b0 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_w[nw * 32 + l16][kk]);
+      const Bf16Vec16 b1 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_w[nw * 32 + 16 + l16][kk]);
+      const Bf16Vec16 a0 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_xhi[mw * 32 + l16][kk]);
+      const Bf16Vec16 a1 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_xhi[mw * 32 + 16 + l16][kk]);
+      acc[0][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0][0]);
+      acc[0][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc[0][1]);
+      acc[1][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1][0]);
+      acc[1][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[1][1]);
+      const Bf16Vec16 l0 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_xlo[mw * 32 + l16][kk]);
+      const Bf16Vec16 l1 =
+          *reinterpret_cast<const Bf16Vec16*>(&s_xlo[mw * 32 + 16 + l16][kk]);
+      accl[0][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l0, b0, accl[0][0]);
+      accl[0][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l0, b1, accl[0][1]);
+      accl[1][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l1, b0, accl[1][0]);
+      accl[1][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l1, b1, accl[1][1]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+  }
+
+#pragma unroll
+  for (int ti = 0; ti < 2; ++ti)
+#pragma unroll
+    for (int ri = 0; ri < 2; ++ri) {
+      const uint32_t gr = r0 + nw * 32 + ri * 16 + l16;
+      if (gr < m)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const uint32_t gt = t0 + mw * 32 + ti * 16 + 2 * e + half;
+          if (gt < n)
+            y[(uint64_t)gt * m + gr] = acc[ti][ri][e] + accl[ti][ri][e];
+        }
+    }
+}
+
 // The index of a row's largest value, the lower index on ties (NaN counts as
 // -inf), in two launches: kArgBlocks blocks each reduce a chunk to its best
 // (value, index), then one block reduces those.
@@ -2469,21 +2766,67 @@ __global__ void ArgmaxBatchPass2(const float* part_v, const int32_t* part_i,
   out[row] = id;
 }
 
-// Exact device sampling on one logit row, adapted from ds41-gufo-extension
-// (ds41_v41_sample_row, E131).
-constexpr uint32_t kSampleBlocks = 128, kSampleThreads = 256, kSamplePer = 8;
-constexpr double kSampleTiny = 1e-300;
+// Exact device sampling on one logit row, with hy4_head_select's noise.
+constexpr uint32_t kSampleBlocks = 128, kSampleThreads = 256;
+constexpr uint32_t kSampleMaxCand = 4096;
+
+struct SampleShard {
+  float score;
+  int32_t row;
+};
 
 struct SampleScratch {
   hy4_sample_result result;
   float max[kSampleBlocks];
   int32_t arg[kSampleBlocks];
-  int32_t big[kSampleBlocks];
-  double sum[kSampleBlocks];
   float raw_max[kSampleBlocks];
   int32_t raw_arg[kSampleBlocks];
+  SampleShard nom[2 * kSampleBlocks];
+  SampleShard cand[kSampleMaxCand];
+  double z_below[kSampleBlocks];
+  uint32_t count;
+  float threshold;
+  float mx;
 };
 static_assert(sizeof(SampleScratch) <= HY4_SAMPLE_SCRATCH_BYTES);
+
+__device__ __forceinline__ bool SampleShardBetter(const SampleShard& a,
+                                                  const SampleShard& b) {
+  return a.row >= 0 && (b.row < 0 || a.score > b.score ||
+                        (a.score == b.score && a.row < b.row));
+}
+
+__device__ __forceinline__ void SampleTournament(SampleShard* e) {
+  __syncthreads();
+  for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
+    if (threadIdx.x < o &&
+        SampleShardBetter(e[threadIdx.x + o], e[threadIdx.x]))
+      e[threadIdx.x] = e[threadIdx.x + o];
+    __syncthreads();
+  }
+}
+
+template<uint32_t kN>
+__device__ __forceinline__ void SampleBitonicSort(SampleShard* a) {
+  for (uint32_t k = 2; k <= kN; k <<= 1) {
+    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+      for (uint32_t i = threadIdx.x; i < kN; i += kSampleThreads) {
+        const uint32_t ixj = i ^ j;
+        if (ixj > i) {
+          const bool asc = (i & k) == 0;
+          const bool swap = asc ? SampleShardBetter(a[ixj], a[i])
+                                : SampleShardBetter(a[i], a[ixj]);
+          if (swap) {
+            const SampleShard tmp = a[i];
+            a[i] = a[ixj];
+            a[ixj] = tmp;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
 
 __device__ __forceinline__ float SampleLogit(const float* logits,
                                              const uint32_t* mask, uint32_t i) {
@@ -2498,7 +2841,7 @@ __device__ void SampleSpan(uint32_t n, uint32_t b, uint32_t* lo, uint32_t* hi) {
 
 __global__ void __launch_bounds__(kSampleThreads)
     SampleMaxKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                    SampleScratch* s) {
+                    float temperature, uint64_t seed, SampleScratch* s) {
   __shared__ float sv[kSampleThreads], rv[kSampleThreads];
   __shared__ int32_t sa[kSampleThreads], ra[kSampleThreads];
   uint32_t lo, hi;
@@ -2511,9 +2854,12 @@ __global__ void __launch_bounds__(kSampleThreads)
       continue;
     if (SampleBetter(x, (int32_t)i, w, b))
       w = x, b = (int32_t)i;
-    if (isfinite(SampleLogit(logits, mask, i)) &&
-        SampleBetter(x, (int32_t)i, v, a))
-      v = x, a = (int32_t)i;
+    if (!isfinite(SampleLogit(logits, mask, i)))
+      continue;
+    const float y =
+        temperature > 0.0f ? x + temperature * Hy4Gumbel(seed, i) : x;
+    if (SampleBetter(y, (int32_t)i, v, a))
+      v = y, a = (int32_t)i;
   }
   sv[threadIdx.x] = v;
   sa[threadIdx.x] = a;
@@ -2541,171 +2887,342 @@ __global__ void __launch_bounds__(kSampleThreads)
   }
 }
 
-__device__ void SampleGlobalMax(const float* max, const int32_t* arg, float* v,
-                                int32_t* a) {
-  *v = -INFINITY;
-  *a = -1;
-  for (uint32_t b = 0; b < kSampleBlocks; ++b)
-    if (SampleBetter(max[b], arg[b], *v, *a))
-      *v = max[b], *a = arg[b];
-}
-
-__global__ void SampleArgmaxFinishKernel(const uint32_t* mask,
-                                         SampleScratch* s) {
-  if (threadIdx.x != 0)
-    return;
-  hy4_sample_result r{-1, 0, -1};
-  float mx;
-  int32_t arg;
-  SampleGlobalMax(s->max, s->arg, &mx, &arg);
-  r.token = arg;
-  r.degenerate = arg < 0 ? 1 : 0;
-  r.argmax = arg;
-  if (mask) {
-    float raw;
-    SampleGlobalMax(s->raw_max, s->raw_arg, &raw, &r.argmax);
-  }
-  s->result = r;
-}
-
-__device__ __forceinline__ double SampleTerm(float x, double mx, double t) {
-  return isfinite(x) ? exp(((double)x - mx) / t) : 0.0;
-}
-
-__global__ void __launch_bounds__(kSampleThreads)
-    SampleSumKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                    float temperature, SampleScratch* s) {
-  __shared__ double ss[kSampleThreads];
-  __shared__ int32_t sb[kSampleThreads];
-  __shared__ float smax;
-  if (threadIdx.x == 0) {
-    int32_t a;
-    SampleGlobalMax(s->max, s->arg, &smax, &a);
-  }
+__global__ void __launch_bounds__(kSampleBlocks)
+    SampleFinishKernel(SampleScratch* s) {
+  __shared__ float sv[kSampleBlocks], rv[kSampleBlocks];
+  __shared__ int32_t sa[kSampleBlocks], ra[kSampleBlocks];
+  const uint32_t tid = threadIdx.x;
+  sv[tid] = s->max[tid];
+  sa[tid] = s->arg[tid];
+  rv[tid] = s->raw_max[tid];
+  ra[tid] = s->raw_arg[tid];
   __syncthreads();
+  for (uint32_t o = kSampleBlocks / 2; o > 0; o >>= 1) {
+    if (tid < o) {
+      if (SampleBetter(sv[tid + o], sa[tid + o], sv[tid], sa[tid]))
+        sv[tid] = sv[tid + o], sa[tid] = sa[tid + o];
+      if (SampleBetter(rv[tid + o], ra[tid + o], rv[tid], ra[tid]))
+        rv[tid] = rv[tid + o], ra[tid] = ra[tid + o];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    hy4_sample_result r{sa[0], sa[0] < 0 ? 1 : 0, ra[0]};
+    s->result = r;
+  }
+}
+
+// Pass 1 of filtered unscreened sampling: per-block raw argmax + top-2 allowed
+// logits per block (256 nominees total).
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterNominateKernel(const float* __restrict__ logits,
+                               const uint32_t* __restrict__ mask, uint32_t n,
+                               SampleScratch* __restrict__ s) {
+  __shared__ SampleShard e[kSampleThreads];
+  __shared__ float rv[kSampleThreads];
+  __shared__ int32_t ra[kSampleThreads];
   uint32_t lo, hi;
   SampleSpan(n, blockIdx.x, &lo, &hi);
-  const double mx = smax, t = temperature;
-  double sum = 0.0;
-  int32_t big = 0;
-  if (isfinite(smax)) {
-    for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
-      const double e = SampleTerm(SampleLogit(logits, mask, i), mx, t);
-      sum += e;
-      big += e > kSampleTiny;
+  float rw = -INFINITY;
+  int32_t rb = -1;
+  SampleShard best1{0.0f, -1}, best2{0.0f, -1};
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
+    const float x = logits[i];
+    if (!isfinite(x))
+      continue;
+    if (SampleBetter(x, (int32_t)i, rw, rb))
+      rw = x, rb = (int32_t)i;
+    if (!isfinite(SampleLogit(logits, mask, i)))
+      continue;
+    const SampleShard c{x, (int32_t)i};
+    if (SampleShardBetter(c, best1)) {
+      best2 = best1;
+      best1 = c;
+    } else if (SampleShardBetter(c, best2)) {
+      best2 = c;
     }
   }
-  ss[threadIdx.x] = sum;
-  sb[threadIdx.x] = big;
+  rv[threadIdx.x] = rw;
+  ra[threadIdx.x] = rb;
+  e[threadIdx.x] = best1;
   __syncthreads();
   for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
     if (threadIdx.x < o) {
-      ss[threadIdx.x] += ss[threadIdx.x + o];
-      sb[threadIdx.x] += sb[threadIdx.x + o];
+      if (SampleBetter(rv[threadIdx.x + o], ra[threadIdx.x + o],
+                       rv[threadIdx.x], ra[threadIdx.x]))
+        rv[threadIdx.x] = rv[threadIdx.x + o],
+        ra[threadIdx.x] = ra[threadIdx.x + o];
+      if (SampleShardBetter(e[threadIdx.x + o], e[threadIdx.x]))
+        e[threadIdx.x] = e[threadIdx.x + o];
     }
     __syncthreads();
   }
+  const SampleShard top1 = e[0];
+  e[threadIdx.x] = (best1.row == top1.row) ? best2 : best1;
+  SampleTournament(e);
   if (threadIdx.x == 0) {
-    s->sum[blockIdx.x] = ss[0];
-    s->big[blockIdx.x] = sb[0];
+    s->raw_max[blockIdx.x] = rv[0];
+    s->raw_arg[blockIdx.x] = ra[0];
+    s->nom[2 * blockIdx.x] = top1;
+    s->nom[2 * blockIdx.x + 1] = e[0];
   }
 }
 
+// Pass 2: sorts the 256 nominees and selects the candidate threshold.
 __global__ void __launch_bounds__(kSampleThreads)
-    SamplePickKernel(const float* logits, const uint32_t* mask, uint32_t n,
-                     float temperature, double u, SampleScratch* s) {
-  __shared__ double scan[kSampleThreads];
-  __shared__ double sh_total, sh_start;
-  __shared__ float sh_max;
-  __shared__ int32_t sh_owner, sh_found, sh_last, sh_done;
-  if (threadIdx.x == 0) {
-    hy4_sample_result r{-1, 0, -1};
-    int32_t arg;
-    SampleGlobalMax(s->max, s->arg, &sh_max, &arg);
-    r.argmax = arg;
-    if (mask) {
-      float raw;
-      SampleGlobalMax(s->raw_max, s->raw_arg, &raw, &r.argmax);
-    }
-    double total = 0.0;
-    int32_t big = 0;
-    for (uint32_t b = 0; b < kSampleBlocks; ++b) {
-      total += s->sum[b];
-      big += s->big[b];
-    }
-    sh_done = 1;
-    sh_total = total;
-    if (arg < 0 || !(total > 0.0) || big < 2) {
-      r.degenerate = 1;
-    } else {
-      sh_done = 0;
-      double left = u;
-      int32_t owner = -1, last = -1;
-      for (uint32_t b = 0; b < kSampleBlocks; ++b) {
-        const double w = s->sum[b] / total;
-        if (!(w > 0.0))
-          continue;
-        last = (int32_t)b;
-        if (left - w < 0.0) {
-          owner = (int32_t)b;
-          break;
-        }
-        left -= w;
-      }
-      sh_owner = owner >= 0 ? owner : last;
-      sh_start = owner >= 0 ? left : INFINITY;
-      if (sh_owner < 0)
-        r.degenerate = sh_done = 1;
-    }
-    s->result = r;
-  }
-  __syncthreads();
-  if (sh_done)
-    return;
-  uint32_t lo, hi;
-  SampleSpan(n, (uint32_t)sh_owner, &lo, &hi);
-  const double mx = sh_max, t = temperature, total = sh_total;
-  const uint32_t first = lo + threadIdx.x * kSamplePer;
-  double run[kSamplePer];
-  double local = 0.0;
-#pragma unroll
-  for (uint32_t j = 0; j < kSamplePer; ++j) {
-    const uint32_t idx = first + j;
-    run[j] = idx < hi
-                 ? SampleTerm(SampleLogit(logits, mask, idx), mx, t) / total
-                 : 0.0;
-    local += run[j];
-  }
-  scan[threadIdx.x] = local;
-  if (threadIdx.x == 0) {
-    sh_found = INT32_MAX;
-    sh_last = -1;
-  }
-  __syncthreads();
-  for (uint32_t o = 1; o < kSampleThreads; o <<= 1) {
-    const double add = threadIdx.x >= o ? scan[threadIdx.x - o] : 0.0;
-    __syncthreads();
-    scan[threadIdx.x] += add;
-    __syncthreads();
-  }
-  double left = sh_start - (scan[threadIdx.x] - local);
-  int32_t found = -1, last = -1;
-#pragma unroll
-  for (uint32_t j = 0; j < kSamplePer; ++j) {
-    if (!(run[j] > 0.0))
-      continue;
-    last = (int32_t)(first + j);
-    left -= run[j];
-    if (found < 0 && left < 0.0)
-      found = (int32_t)(first + j);
-  }
-  if (found >= 0)
-    atomicMin(&sh_found, found);
-  if (last >= 0)
-    atomicMax(&sh_last, last);
-  __syncthreads();
+    SampleFilterThresholdKernel(int32_t top_k, int32_t min_keep,
+                                float temperature, float top_p, float min_p,
+                                SampleScratch* __restrict__ s) {
+  __shared__ SampleShard a[2 * kSampleBlocks];
   if (threadIdx.x == 0)
-    s->result.token = sh_found != INT32_MAX ? sh_found : sh_last;
+    s->count = 0;
+  if (threadIdx.x < kSampleBlocks)
+    s->z_below[threadIdx.x] = 0.0;
+  a[threadIdx.x] = s->nom[threadIdx.x];
+  __syncthreads();
+  SampleBitonicSort<2 * kSampleBlocks>(a);
+  if (threadIdx.x != 0)
+    return;
+  if (a[0].row < 0) {
+    s->threshold = -INFINITY;
+    s->mx = 0.0f;
+    return;
+  }
+  const float mx = a[0].score;
+  s->mx = mx;
+  if (top_k > 0) {
+    const uint32_t keep = (uint32_t)(top_k > min_keep ? top_k : min_keep);
+    const SampleShard kth = a[keep - 1];
+    float thr =
+        kth.row < 0 ? -INFINITY : kth.score - 1e-5f * (1.0f + fabsf(kth.score));
+    if (top_p >= 1.0f && min_p > 0.0f && min_keep <= 1) {
+      const float mp_thr =
+          mx + temperature * logf(min_p) - 1e-5f * (1.0f + fabsf(mx));
+      if (mp_thr > thr)
+        thr = mp_thr;
+    }
+    s->threshold = thr;
+  } else if (top_p < 1.0f) {
+    const float inv_t = 1.0f / temperature;
+    uint32_t valid = 0;
+    float z_nom = 0.0f;
+    while (valid < 2 * kSampleBlocks && a[valid].row >= 0) {
+      z_nom += __expf((a[valid].score - mx) * inv_t);
+      ++valid;
+    }
+    const uint32_t floor_k =
+        (uint32_t)min_keep < valid ? (uint32_t)min_keep : valid;
+    const float target = top_p * z_nom;
+    float cum = 0.0f;
+    uint32_t k_nom = 0;
+    while (k_nom < valid) {
+      cum += __expf((a[k_nom].score - mx) * inv_t);
+      ++k_nom;
+      if (k_nom >= floor_k && cum >= target)
+        break;
+    }
+    uint32_t idx = k_nom + 16u;
+    if (idx < 31u)
+      idx = 31u;
+    if (idx < floor_k)
+      idx = floor_k;
+    if (idx >= valid)
+      idx = valid - 1u;
+    float tau = a[idx].score;
+    const float tail_eps = fmaxf(1e-6f, (1.0f - top_p) * 0.005f);
+    const float tau_eps = mx + temperature * logf(tail_eps);
+    if (tau_eps < tau)
+      tau = tau_eps;
+    s->threshold = tau - 1e-5f * (1.0f + fabsf(tau));
+  } else {
+    s->threshold = mx + temperature * logf(min_p) - 1e-5f * (1.0f + fabsf(mx));
+  }
+}
+
+// Pass 3: collects all allowed rows >= threshold into s->cand and (when
+// track_below == 1) sums exact exp((x - mx) / T) for allowed rows < threshold.
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterCollectKernel(const float* __restrict__ logits,
+                              const uint32_t* __restrict__ mask, uint32_t n,
+                              int track_below, float temperature,
+                              SampleScratch* __restrict__ s) {
+  __shared__ double s_red[kSampleThreads];
+  uint32_t lo, hi;
+  SampleSpan(n, blockIdx.x, &lo, &hi);
+  const float threshold = s->threshold;
+  const float mx_f = s->mx;
+  const double mx = (double)mx_f;
+  const float inv_t_f = track_below ? 1.0f / temperature : 0.0f;
+  const double inv_t = track_below ? 1.0 / (double)temperature : 0.0;
+  double my_below = 0.0;
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kSampleThreads) {
+    const float x = SampleLogit(logits, mask, i);
+    if (!isfinite(x))
+      continue;
+    if (!(x < threshold)) {
+      const uint32_t dst = atomicAdd(&s->count, 1u);
+      if (dst < kSampleMaxCand)
+        s->cand[dst] = SampleShard{x, (int32_t)i};
+    } else if (track_below && (x - mx_f) * inv_t_f > -30.0f) {
+      my_below += exp(((double)x - mx) * inv_t);
+    }
+  }
+  if (track_below) {
+    s_red[threadIdx.x] = my_below;
+    __syncthreads();
+    for (uint32_t o = kSampleThreads / 2; o > 0; o >>= 1) {
+      if (threadIdx.x < o)
+        s_red[threadIdx.x] += s_red[threadIdx.x + o];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0)
+      s->z_below[blockIdx.x] = s_red[0];
+  }
+}
+
+// Pass 4: adaptively sorts surviving candidates, applies top_k -> top_p ->
+// min_p, and draws via Gumbel-max for `seed`.
+__global__ void __launch_bounds__(kSampleThreads)
+    SampleFilterFinishKernel(float temperature, int32_t top_k, float top_p,
+                             float min_p, int32_t min_keep, int track_below,
+                             uint64_t seed, SampleScratch* __restrict__ s) {
+  __shared__ SampleShard a[kSampleMaxCand];
+  __shared__ SampleShard pick[kSampleThreads];
+  __shared__ uint32_t s_keep;
+  __shared__ int32_t s_raw_arg;
+
+  // Reduce raw argmax across kSampleBlocks in parallel.
+  if (threadIdx.x < kSampleBlocks)
+    pick[threadIdx.x] =
+        SampleShard{s->raw_max[threadIdx.x], s->raw_arg[threadIdx.x]};
+  else
+    pick[threadIdx.x] = SampleShard{0.0f, -1};
+  SampleTournament(pick);
+  if (threadIdx.x == 0)
+    s_raw_arg = pick[0].row;
+
+  const uint32_t n = s->count;
+  if (n == 0 || n > kSampleMaxCand) {
+    if (threadIdx.x == 0)
+      s->result = hy4_sample_result{-1, 1, s_raw_arg};
+    return;
+  }
+  const uint32_t sort_n = n <= 64u     ? 64u
+                          : n <= 256u  ? 256u
+                          : n <= 1024u ? 1024u
+                                       : kSampleMaxCand;
+  for (uint32_t i = threadIdx.x; i < sort_n; i += kSampleThreads)
+    a[i] = i < n ? s->cand[i] : SampleShard{0.0f, -1};
+  __syncthreads();
+  if (sort_n == 64u)
+    SampleBitonicSort<64u>(a);
+  else if (sort_n == 256u)
+    SampleBitonicSort<256u>(a);
+  else if (sort_n == 1024u)
+    SampleBitonicSort<1024u>(a);
+  else
+    SampleBitonicSort<kSampleMaxCand>(a);
+
+  if (threadIdx.x == 0) {
+    const uint32_t min_k = min_keep > 1 ? (uint32_t)min_keep : 1u;
+    uint32_t keep = n;
+    const uint32_t floor_k = min_k < keep ? min_k : keep;
+    const double inv_t = 1.0 / (double)temperature;
+    const double mx = (double)a[0].score;
+    bool ok = true;
+    if (track_below) {
+      double z_below = 0.0;
+      for (uint32_t b = 0; b < kSampleBlocks; ++b)
+        z_below += s->z_below[b];
+      double z_cand = 0.0;
+      for (uint32_t i = 0; i < n; ++i)
+        z_cand += exp(((double)a[i].score - mx) * inv_t);
+      const double z_total = z_cand + z_below;
+      if (!(z_total > 0.0) || !isfinite(z_total)) {
+        ok = false;
+      } else {
+        const double target = (double)top_p * z_total;
+        double cum = 0.0;
+        uint32_t tp_keep = 0;
+        while (tp_keep < n) {
+          cum += exp(((double)a[tp_keep].score - mx) * inv_t);
+          ++tp_keep;
+          if (tp_keep >= floor_k && cum >= target)
+            break;
+        }
+        // If even all n collected rows didn't reach target, fall back to host.
+        if (cum < target && tp_keep == n && z_below > 0.0) {
+          ok = false;
+        } else {
+          keep = tp_keep;
+          if (min_p > 0.0f && keep > 1) {
+            const double thr = (double)temperature * log((double)min_p);
+            uint32_t mp_keep = 0;
+            while (mp_keep < keep && (double)a[mp_keep].score - mx >= thr)
+              ++mp_keep;
+            const uint32_t mp_floor = min_k < keep ? min_k : keep;
+            keep = mp_keep > mp_floor ? mp_keep : mp_floor;
+          }
+        }
+      }
+    } else {
+      if (top_k > 0) {
+        const uint32_t tk =
+            (uint32_t)top_k > floor_k ? (uint32_t)top_k : floor_k;
+        if (tk < keep)
+          keep = tk;
+      }
+      if (top_p < 1.0f && keep > 1) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < keep; ++i)
+          sum += exp(((double)a[i].score - mx) * inv_t);
+        if (!(sum > 0.0) || !isfinite(sum)) {
+          ok = false;
+        } else {
+          const double target = (double)top_p * sum;
+          double cum = 0.0;
+          uint32_t tp_keep = 0;
+          while (tp_keep < keep) {
+            cum += exp(((double)a[tp_keep].score - mx) * inv_t);
+            ++tp_keep;
+            if (tp_keep >= floor_k && cum >= target)
+              break;
+          }
+          keep = tp_keep;
+        }
+      }
+      if (ok && min_p > 0.0f && keep > 1) {
+        const double thr = (double)temperature * log((double)min_p);
+        uint32_t mp_keep = 0;
+        while (mp_keep < keep && (double)a[mp_keep].score - mx >= thr)
+          ++mp_keep;
+        const uint32_t mp_floor = min_k < keep ? min_k : keep;
+        keep = mp_keep > mp_floor ? mp_keep : mp_floor;
+      }
+    }
+    s_keep = ok ? keep : 0u;
+  }
+  __syncthreads();
+  const uint32_t keep = s_keep;
+  if (keep == 0u) {
+    if (threadIdx.x == 0)
+      s->result = hy4_sample_result{-1, 1, s_raw_arg};
+    return;
+  }
+  SampleShard mine{0.0f, -1};
+  for (uint32_t i = threadIdx.x; i < keep; i += kSampleThreads) {
+    const float sc =
+        a[i].score + temperature * Hy4Gumbel(seed, (uint32_t)a[i].row);
+    const SampleShard c{sc, a[i].row};
+    if (isfinite(sc) && SampleShardBetter(c, mine))
+      mine = c;
+  }
+  pick[threadIdx.x] = mine;
+  SampleTournament(pick);
+  if (threadIdx.x == 0) {
+    const int32_t tok = pick[0].row;
+    s->result = hy4_sample_result{tok, tok < 0 ? 1 : 0, s_raw_arg};
+  }
 }
 
 // Q8_0 blocks of 32 binary16 values: d = max |v| / 127, q = round(v / d).
@@ -3281,8 +3798,10 @@ constexpr uint32_t kAbsOut = 512;
 constexpr uint32_t kAbsMaxK = 256;
 constexpr uint32_t kAbsOutPitch = kAbsOut + 8;
 
+template<bool kRope>
 __global__ void __launch_bounds__(512)
     MlaAbsorb(const _Float16* wq, const float* wd, const float* q,
+              const int32_t* pos, const int32_t* pos_hw, float base,
               _Float16* out, uint32_t n, uint32_t heads, uint32_t nope,
               uint32_t n_rot) {
   __shared__ __align__(16) _Float16 xs[kAbsTok * (kAbsMaxK + 8)];
@@ -3381,18 +3900,39 @@ __global__ void __launch_bounds__(512)
                                   c) =
             *reinterpret_cast<const uint4*>(os + rr * kAbsOutPitch + c);
     }
-    for (uint32_t i = tid; i < 16 * (n_rot / 4); i += blockDim.x) {
-      const uint32_t rr = i / (n_rot / 4), c = i % (n_rot / 4) * 4;
-      const uint32_t t = t0 + r * 16 + rr;
-      if (t >= n)
-        continue;
-      const float4 v = *reinterpret_cast<const float4*>(
-          q + ((uint64_t)t * heads + g) * head_k + nope + c);
-      _Float16* d = out + ((uint64_t)t * heads + g) * row_out + kAbsOut + c;
-      d[0] = (_Float16)v.x;
-      d[1] = (_Float16)v.y;
-      d[2] = (_Float16)v.z;
-      d[3] = (_Float16)v.w;
+    if constexpr (kRope) {
+      const uint32_t pairs = n_rot / 2;
+      for (uint32_t i = tid; i < 16 * pairs; i += blockDim.x) {
+        const uint32_t rr = i / pairs;
+        const uint32_t pair = i % pairs;
+        const uint32_t t = t0 + r * 16 + rr;
+        if (t >= n)
+          continue;
+        int32_t p = pos[t];
+        if (pos_hw != nullptr && pair < 30 && pair % 3 != 0)
+          p = pos_hw[2 * t + (pair % 3 - 1)];
+        const float2 v = *reinterpret_cast<const float2*>(
+            q + ((uint64_t)t * heads + g) * head_k + nope + 2 * pair);
+        const float2 rot = RopeRotate(v.x, v.y, p, pair, n_rot, base);
+        const _Float16 out2[2] = {(_Float16)rot.x, (_Float16)rot.y};
+        *reinterpret_cast<uint32_t*>(out + ((uint64_t)t * heads + g) * row_out +
+                                     kAbsOut + 2 * pair) =
+            __builtin_bit_cast(uint32_t, out2);
+      }
+    } else {
+      for (uint32_t i = tid; i < 16 * (n_rot / 4); i += blockDim.x) {
+        const uint32_t rr = i / (n_rot / 4), c = i % (n_rot / 4) * 4;
+        const uint32_t t = t0 + r * 16 + rr;
+        if (t >= n)
+          continue;
+        const float4 v = *reinterpret_cast<const float4*>(
+            q + ((uint64_t)t * heads + g) * head_k + nope + c);
+        _Float16* d = out + ((uint64_t)t * heads + g) * row_out + kAbsOut + c;
+        d[0] = (_Float16)v.x;
+        d[1] = (_Float16)v.y;
+        d[2] = (_Float16)v.z;
+        d[3] = (_Float16)v.w;
+      }
     }
     __syncthreads();
   }
@@ -3422,30 +3962,23 @@ uint32_t Blocks(uint64_t count, uint32_t cap = 4096) {
 
 namespace {
 
-/* Three workgroups with eight loads per thread in flight take the bandwidth
- * other kernels leave without slowing them: two are too slow to finish in
- * time, and four or more compete (E86). */
-constexpr int kReadAheadBlocks = 3;
+/* One word per 64-byte line and one load per thread in flight: the cache fills
+ * whole lines, and the pass's own kernels keep the memory pipeline. Four
+ * workgroups are the best or within 0.3% of it on every format (E124). */
+constexpr int kReadAheadBlocks = 4;
+constexpr uint64_t kReadAheadLine = 64;
 
 __global__ __launch_bounds__(256) void ReadAheadKernel(
-    const uint4* __restrict__ a, uint64_t a_count, const uint4* __restrict__ b,
-    uint64_t b_count, uint32_t* sink) {
-  constexpr int kLoads = 8;
+    const uint32_t* __restrict__ a, uint64_t a_lines,
+    const uint32_t* __restrict__ b, uint64_t b_lines, uint32_t* sink) {
   const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
   uint32_t acc = 0;
   for (int r = 0; r < 2; ++r) {
-    const uint4* p = r ? b : a;
-    const uint64_t n = r ? b_count : a_count;
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    for (; i + (kLoads - 1) * stride < n; i += kLoads * stride) {
-      uint4 v[kLoads];
-#pragma unroll
-      for (int k = 0; k < kLoads; ++k)
-        v[k] = p[i + k * stride];
-#pragma unroll
-      for (int k = 0; k < kLoads; ++k)
-        acc ^= v[k].x ^ v[k].w;
-    }
+    const uint32_t* p = r ? b : a;
+    const uint64_t n = r ? b_lines : a_lines;
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += stride)
+      acc ^= p[i * (kReadAheadLine / sizeof(uint32_t))];
   }
   /* Keeps the loads; sink is null. */
   if (acc == 0x9e3779b9u && sink)
@@ -3539,7 +4072,7 @@ int hy4_hc_pre(const float* h, const float* fn, const float* scale,
   if (!partial)
     return 1;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   const dim3 groups(kHcSlices, (n + kTok - 1) / kTok);
   if (n >= kTok && n_mix == 8)
     HcMixTokens<kTok, 8><<<groups, kBlock, 0, stream>>>(
@@ -3563,7 +4096,7 @@ int hy4_hc_post_pre(const float* y, const float* post_prev, float* h,
   if (n == 0)
     return 0;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   if (n < kTok || (n_mix != 8 && n_mix != 4) || hc > 8) {
     if (int rc = hy4_hc_post(y, h, post_prev, h, n, hc, dim, stream))
       return rc;
@@ -3599,7 +4132,7 @@ int hy4_hc_post_pre_norm(const float* y, const float* post_prev, float* h,
   if (!partial)
     return 1;
   const uint32_t n_mix = post ? 2 * hc : hc;
-  constexpr uint32_t kTok = 8;
+  constexpr uint32_t kTok = 4;
   const dim3 groups(kHcSlices, (n + kTok - 1) / kTok);
   if (y) {
     if (n >= kTok && n_mix == 8) {
@@ -3802,35 +4335,30 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
                                  stream);
   }
   const uint32_t nb = k / 32;
-  auto launch_pair = [&]<uint32_t kWaves>(uint32_t t0, uint32_t nt) {
-    const dim3 grid(m / 32, 2);
+  auto launch_pair = [&]<uint32_t kWaves>() {
     const uint32_t threads = kWaves * 32;
     const uint8_t* p1 = (const uint8_t*)w1;
     const uint8_t* p2 = (const uint8_t*)w2;
-    const float* xp = x + (uint64_t)t0 * k;
-    float* yp = y + (uint64_t)t0 * 2 * m;
-    if (nt == 1)
+    if (n == 1)
       GemvQ8_0PairRows<kWaves, 1>
-          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, 1);
-    else if (nt == 2)
+          <<<dim3(m / 32, 2, 1), threads, 0, stream>>>(p1, p2, x, y, m, k, 1);
+    else if (n == 2)
       GemvQ8_0PairRows<kWaves, 2>
-          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, 2);
-    else if (nt <= 4)
+          <<<dim3(m / 32, 2, 1), threads, 0, stream>>>(p1, p2, x, y, m, k, 2);
+    else if (n <= 4)
       GemvQ8_0PairRows<kWaves, 4>
-          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, nt);
+          <<<dim3(m / 32, 2, 1), threads, 0, stream>>>(p1, p2, x, y, m, k, n);
     else
       GemvQ8_0PairRows<kWaves, 8>
-          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, nt);
+          <<<dim3(m / 32, 2, (n + 7) / 8), threads, 0, stream>>>(p1, p2, x, y,
+                                                                 m, k, n);
   };
-  for (uint32_t t0 = 0; t0 < n; t0 += kMaxTok) {
-    const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
-    if (nb <= 4)
-      launch_pair.template operator()<4>(t0, nt);
-    else if (nb == 6)
-      launch_pair.template operator()<6>(t0, nt);
-    else
-      launch_pair.template operator()<8>(t0, nt);
-  }
+  if (nb <= 4)
+    launch_pair.template operator()<4>();
+  else if (nb == 6)
+    launch_pair.template operator()<6>();
+  else
+    launch_pair.template operator()<8>();
   return Status();
 }
 
@@ -4075,6 +4603,17 @@ int hy4_route(const float* logits, const float* bias, int32_t* ids, float* weigh
   if (n == 0) return 0;
   if (k > kBlock || k > n_experts)
     return 1;
+  if (n >= 128 && n_experts <= 512 && k <= 32) {
+    const uint32_t warps_per_blk = 8u;
+    const uint32_t blocks = (n + warps_per_blk - 1) / warps_per_blk;
+    if (n_experts <= 256)
+      RouteWarp<8><<<blocks, warps_per_blk * 32u, 0, stream>>>(
+          logits, bias, ids, weights, n, n_experts, k, norm, scale);
+    else
+      RouteWarp<16><<<blocks, warps_per_blk * 32u, 0, stream>>>(
+          logits, bias, ids, weights, n, n_experts, k, norm, scale);
+    return Status();
+  }
   Route<<<n, kBlock, 2 * n_experts * sizeof(float), stream>>>(logits, bias, ids, weights, n_experts, k, norm,
                                                               scale);
   return Status();
@@ -4337,8 +4876,26 @@ int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
     return 1;
   if (n == 0 || heads == 0)
     return 0;
-  MlaAbsorb<<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
-      reinterpret_cast<const _Float16*>(wq), wd, q,
+  MlaAbsorb<false>
+      <<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
+          reinterpret_cast<const _Float16*>(wq), wd, q, nullptr, nullptr, 0.0f,
+          reinterpret_cast<_Float16*>(out), n, heads, nope, n_rot);
+  return Status();
+}
+
+int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
+                        const int32_t* pos, const int32_t* pos_hw, float base,
+                        uint16_t* out, uint32_t n, uint32_t heads,
+                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
+                        hipStream_t stream) {
+  if (kv_lora != kAbsOut || nope % 32 != 0 || nope == 0 || nope > kAbsMaxK ||
+      n_rot % 8 != 0 || n_rot > 128 || !pos ||
+      (pos_hw != nullptr && n_rot != 64))
+    return 1;
+  if (n == 0 || heads == 0)
+    return 0;
+  MlaAbsorb<true><<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
+      reinterpret_cast<const _Float16*>(wq), wd, q, pos, pos_hw, base,
       reinterpret_cast<_Float16*>(out), n, heads, nope, n_rot);
   return Status();
 }
@@ -4391,6 +4948,18 @@ int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
   SgemmNt<uint16_t>
       <<<dim3((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok), 256, 0,
          stream>>>(x, w, y, n, m, k);
+  return Status();
+}
+
+int hy4_gemm_nt_bf16_wmma(const float* x, const uint16_t* w, float* y,
+                          uint32_t n, uint32_t m, uint32_t k,
+                          hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (k % 32 != 0)
+    return 1;
+  GemmNtBf16Wmma2Pass<<<dim3((m + 127) / 128, (n + 63) / 64), 256, 0, stream>>>(
+      x, w, y, n, m, k);
   return Status();
 }
 
@@ -4455,22 +5024,48 @@ int hy4_argmax_rows(const float* x, uint32_t rows, uint32_t dim, float* work,
 }
 
 int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
-                   float temperature, double u, void* scratch,
+                   float temperature, uint64_t seed, void* scratch,
                    struct hy4_sample_result* out, hipStream_t stream) {
-  if (!logits || !scratch || !out || dim == 0 ||
-      dim > kSampleBlocks * kSampleThreads * kSamplePer)
+  if (!logits || !scratch || !out || dim == 0)
     return 1;
   auto* s = static_cast<SampleScratch*>(scratch);
-  SampleMaxKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(logits, mask,
-                                                                dim, s);
-  if (temperature <= 0.0f) {
-    SampleArgmaxFinishKernel<<<1, 1, 0, stream>>>(mask, s);
-  } else {
-    SampleSumKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
-        logits, mask, dim, temperature, s);
-    SamplePickKernel<<<1, kSampleThreads, 0, stream>>>(logits, mask, dim,
-                                                       temperature, u, s);
-  }
+  SampleMaxKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, temperature, seed, s);
+  SampleFinishKernel<<<1, kSampleBlocks, 0, stream>>>(s);
+  if (hipMemcpyAsync(out, &s->result, sizeof(*out), hipMemcpyDeviceToHost,
+                     stream) != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess)
+    return 1;
+  return Status();
+}
+
+int hy4_sample_row_filtered(const float* logits, uint32_t dim,
+                            const uint32_t* mask, float temperature,
+                            int32_t top_k, float top_p, float min_p,
+                            int32_t min_keep, uint64_t seed, void* scratch,
+                            struct hy4_sample_result* out, hipStream_t stream) {
+  if (!logits || !scratch || !out || dim == 0 || !(temperature > 0.0f))
+    return 1;
+  const int32_t eff_keep = min_keep > 1 ? min_keep : 1;
+  const bool by_top_k = top_k > 0 && top_k <= (int32_t)(2 * kSampleBlocks) &&
+                        eff_keep <= (int32_t)(2 * kSampleBlocks);
+  const bool by_min_p = top_k == 0 && min_p > 0.0f && min_p < 1.0f &&
+                        top_p >= 1.0f && eff_keep <= 1;
+  const bool by_top_p = top_k == 0 && top_p > 0.0f && top_p < 1.0f &&
+                        eff_keep <= (int32_t)(2 * kSampleBlocks);
+  if (!by_top_k && !by_min_p && !by_top_p)
+    return 1;
+  auto* s = static_cast<SampleScratch*>(scratch);
+  const int track_below = by_top_p ? 1 : 0;
+  SampleFilterNominateKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, s);
+  SampleFilterThresholdKernel<<<1, kSampleThreads, 0, stream>>>(
+      by_top_k ? top_k : 0, eff_keep, temperature, top_p, min_p, s);
+  SampleFilterCollectKernel<<<kSampleBlocks, kSampleThreads, 0, stream>>>(
+      logits, mask, dim, track_below, temperature, s);
+  SampleFilterFinishKernel<<<1, kSampleThreads, 0, stream>>>(
+      temperature, by_top_k ? top_k : 0, top_p, min_p, eff_keep, track_below,
+      seed, s);
   if (hipMemcpyAsync(out, &s->result, sizeof(*out), hipMemcpyDeviceToHost,
                      stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess)
@@ -4502,8 +5097,8 @@ int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
   if (a_bytes + b_bytes == 0)
     return 0;
   ReadAheadKernel<<<kReadAheadBlocks, 256, 0, stream>>>(
-      static_cast<const uint4*>(a), a_bytes / sizeof(uint4),
-      static_cast<const uint4*>(b), b_bytes / sizeof(uint4), nullptr);
+      static_cast<const uint32_t*>(a), a_bytes / kReadAheadLine,
+      static_cast<const uint32_t*>(b), b_bytes / kReadAheadLine, nullptr);
   return Status();
 }
 

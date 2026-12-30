@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "hy4flash",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "api_version": ">= 0.3.93",
   "entry": "hy4flash_register",
   "registration_target": "gufo_hy4flash",
@@ -145,6 +145,13 @@
       "role": "test"
     },
     "hy4flash_exl3_ops_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_halotq_ops_test": {
       "requires": [
         "testing",
         "hip"

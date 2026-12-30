@@ -270,7 +270,8 @@ bool RunGemm(const Stack& st, const std::vector<float>& x, std::uint32_t ldx,
              std::uint32_t rows, const q::Exl3GemmRoute& route,
              std::uint32_t y_rows, std::vector<float>* y,
              const std::vector<std::int32_t>& ids = {},
-             std::size_t xh_elems = std::size_t{1} << 22, bool fused = false) {
+             std::size_t xh_elems = std::size_t{1} << 22, bool fused = false,
+             std::size_t partial_elems = 16) {
   float* dx = Upload(x);
   // Fused: the GEMM reads F16 rows and transforms them itself.
   __half* dxh = nullptr;
@@ -287,7 +288,7 @@ bool RunGemm(const Stack& st, const std::vector<float>& x, std::uint32_t ldx,
   const std::size_t n = static_cast<std::size_t>(y_rows) * st.device.out;
   CheckHip(hipMalloc(reinterpret_cast<void**>(&dy), n * 4), "y");
   CheckHip(hipMemset(dy, 0, n * 4), "y clear");
-  Scratch scratch(xh_elems, 16);
+  Scratch scratch(xh_elems, partial_elems);
   const bool ok = q::Exl3LinearGemm(st.device, dx, ldx, 1, dids,
                                     static_cast<std::uint32_t>(x.size() / ldx),
                                     dy, st.device.out, rows, route, scratch.s,
@@ -328,6 +329,34 @@ void GemmDenseCase(std::uint32_t in, std::uint32_t out, int k,
                            std::to_string(in) + "x" + std::to_string(out) +
                            " rows " + std::to_string(rows) + " rel " +
                            std::to_string(worst));
+}
+
+/// A row's result does not depend on the pass: every prefix of a dense GEMM
+/// gives the bits of the whole one, split along K or not.
+void GemmPrefixCase(std::uint32_t in, std::uint32_t out, int k) {
+  constexpr std::uint32_t kRows = 700;
+  Stack st(in, out, k, 1, 0x7E57U + in + out * 3 + k);
+  st.Prepare();
+  std::uint32_t s = 77U + k;
+  std::vector<float> x(static_cast<std::size_t>(kRows) * in);
+  for (auto& v : x)
+    v = Uniform(&s);
+  constexpr std::size_t kXh = std::size_t{1} << 24;
+  constexpr std::size_t kPartial = std::size_t{1} << 22;
+  std::vector<float> whole;
+  Expect(RunGemm(st, x, in, kRows, {}, kRows, &whole, {}, kXh, false, kPartial),
+         "whole GEMM launch");
+  for (const std::uint32_t rows : {1U, 17U, 128U, 129U, 256U, 300U, 512U}) {
+    const std::vector<float> head(
+        x.begin(), x.begin() + static_cast<std::ptrdiff_t>(rows) * in);
+    std::vector<float> y;
+    Expect(RunGemm(st, head, in, rows, {}, rows, &y, {}, kXh, false, kPartial),
+           "prefix GEMM launch");
+    Expect(std::memcmp(y.data(), whole.data(), y.size() * sizeof(float)) == 0,
+           "dense GEMM K" + std::to_string(k) + " " + std::to_string(in) + "x" +
+               std::to_string(out) + " prefix of " + std::to_string(rows) +
+               " rows");
+  }
 }
 
 void GemmRoutedCase(int k) {
@@ -585,6 +614,12 @@ int main() {
     for (const int k : {2, 4, 6, 7, 8})
       DequantCase(k);
     GemmDenseCase(2560, 640, 4, 129);
+    // Hy4's projections: attention output (two K slices), the others (one).
+    for (const auto& [in, out] :
+         {std::pair{3072U, 512U}, std::pair{3072U, 1536U},
+          std::pair{8192U, 3072U}, std::pair{16384U, 3072U},
+          std::pair{1536U, 3072U}, std::pair{1024U, 8192U}})
+      GemmPrefixCase(in, out, 4);
     GemmDenseCase(6144, 2560, 6, 33);
     DenseCase(640, 2560, 4, 3);
     DenseCase(2560, 640, 4, 70);

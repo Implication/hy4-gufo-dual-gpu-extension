@@ -18,8 +18,13 @@
 // --kl-divergence-base file (its tokens and log-probabilities) and reports
 // the KL divergence from it, the same-top-token rate and the perplexity;
 // --kl-decode BASE scores the same way with the scored half run as one-token
-// decoding passes. --keepcheck N verifies the prompt's last N tokens and
+// decoding passes. --kl-tokens FILE also writes one CSV row per scored token
+// (pos and token are those of the predicted token; nll is clamped as the
+// base file is). --keepcheck N verifies the prompt's last N tokens and
 // checks that after Keep the device draws from the kept row.
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 
 #include <algorithm>
 #include <chrono>
@@ -27,11 +32,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <span>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/hy4_runtime.hpp"
@@ -97,11 +104,14 @@ int main(int argc, char** argv) {
   }
   const std::vector<std::int32_t> prompt = ParseTokens(first_arg);
   int gen = 16;
+  int screen_gen = 0;
   std::uint32_t ctx = 8192;
   std::string logits_path;
   std::string hidden_prefix;
+  std::string calib_dir;
   std::uint32_t ppl = 0;
   std::string kl_path;
+  std::string kl_tokens_path;
   bool kl_decode = false;
   std::uint32_t passcheck = 0;
   std::uint32_t batchcheck = 0;
@@ -112,12 +122,16 @@ int main(int argc, char** argv) {
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--gen") gen = std::atoi(argv[i + 1]);
+    else if (a == "--screen-gen") screen_gen = std::atoi(argv[i + 1]);
     else if (a == "--ctx") ctx = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
     else if (a == "--logits") logits_path = argv[i + 1];
     else if (a == "--hidden")
       hidden_prefix = argv[i + 1];
+    else if (a == "--calib-dump")
+      calib_dir = argv[i + 1];
     else if (a == "--ppl") ppl = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
     else if (a == "--kl") kl_path = argv[i + 1];
+    else if (a == "--kl-tokens") kl_tokens_path = argv[i + 1];
     else if (a == "--kl-decode") {
       kl_path = argv[i + 1];
       kl_decode = true;
@@ -152,6 +166,256 @@ int main(int argc, char** argv) {
   }
 
   std::vector<float> logits;
+  if (!calib_dir.empty()) {
+    std::filesystem::create_directories(calib_dir);
+    struct CalibState {
+      std::string dir;
+      std::uint32_t n_expert_used = 16;
+      hipblasHandle_t blas = nullptr;
+      float* dH = nullptr;
+      std::size_t dH_cap = 0;
+      std::vector<float> hTmp;
+      // Accumulated double-precision Hessians keyed by filename (e.g. "layer_01_H_attn_in.f32")
+      std::unordered_map<std::string, std::vector<double>> hess;
+      std::unordered_map<std::string, std::uint64_t> counts;
+      std::uint64_t moe_tokens = 0;
+      bool failed = false;
+      std::string err_msg;
+
+      void RecordFail(const std::string& msg) {
+        if (!failed) {
+          failed = true;
+          err_msg = msg;
+        }
+      }
+
+      bool EnsureDH(std::size_t elems) {
+        if (elems > dH_cap) {
+          if (dH) {
+            (void)hipFree(dH);
+            dH = nullptr;
+            dH_cap = 0;
+          }
+          const hipError_t he = hipMalloc(&dH, elems * sizeof(float));
+          if (he != hipSuccess) {
+            RecordFail(std::string("hipMalloc failed: ") + hipGetErrorString(he));
+            return false;
+          }
+          dH_cap = elems;
+        }
+        if (hTmp.size() < elems) hTmp.resize(elems);
+        return true;
+      }
+
+      void AccumGram(const std::string& key, const void* x_dev, bool is_f16,
+                     std::uint32_t rows, std::uint32_t cols,
+                     std::uint32_t blk_size, hipStream_t st) {
+        if (failed) return;
+        if (hipblasSetStream(blas, st) != HIPBLAS_STATUS_SUCCESS) {
+          RecordFail("hipblasSetStream failed for " + key);
+          return;
+        }
+        const std::uint32_t n_blk = cols / blk_size;
+        const std::size_t blk_elems = std::size_t{blk_size} * blk_size;
+        if (!EnsureDH(blk_elems)) return;
+        auto& acc = hess[key];
+        if (acc.empty()) acc.assign(n_blk * blk_elems, 0.0);
+        const float one = 1.0f, zero = 0.0f;
+        const hipDataType dt = is_f16 ? HIP_R_16F : HIP_R_32F;
+        const std::size_t elem_b = is_f16 ? 2 : 4;
+        for (std::uint32_t b = 0; b < n_blk; ++b) {
+          const void* ptr =
+              static_cast<const std::uint8_t*>(x_dev) + std::size_t{b} * blk_size * elem_b;
+          if (hipblasGemmEx(blas, HIPBLAS_OP_N, HIPBLAS_OP_T,
+                            static_cast<int>(blk_size), static_cast<int>(blk_size),
+                            static_cast<int>(rows), &one,
+                            ptr, dt, static_cast<int>(cols),
+                            ptr, dt, static_cast<int>(cols),
+                            &zero, dH, HIP_R_32F, static_cast<int>(blk_size),
+                            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) !=
+              HIPBLAS_STATUS_SUCCESS) {
+            RecordFail("hipblasGemmEx failed for " + key);
+            return;
+          }
+          const hipError_t cpy_e = hipMemcpyAsync(
+              hTmp.data(), dH, blk_elems * sizeof(float), hipMemcpyDeviceToHost, st);
+          if (cpy_e != hipSuccess) {
+            RecordFail(std::string("hipMemcpyAsync failed for ") + key + ": " +
+                       hipGetErrorString(cpy_e));
+            return;
+          }
+          const hipError_t syn_e = hipStreamSynchronize(st);
+          if (syn_e != hipSuccess) {
+            RecordFail(std::string("hipStreamSynchronize failed for ") + key +
+                       ": " + hipGetErrorString(syn_e));
+            return;
+          }
+          double* dst = acc.data() + std::size_t{b} * blk_elems;
+          for (std::size_t i = 0; i < blk_elems; ++i) {
+            if (!std::isfinite(hTmp[i])) {
+              RecordFail("non-finite Gram entry in " + key);
+              return;
+            }
+            dst[i] += hTmp[i];
+          }
+        }
+        counts[key] += rows;
+      }
+    } cs;
+    cs.dir = calib_dir;
+    cs.n_expert_used = model->config().n_expert_used;
+    if (prompt.empty()) {
+      std::fprintf(stderr, "calib capture failed: prompt has 0 tokens\n");
+      return 1;
+    }
+    if (hipblasCreate(&cs.blas) != HIPBLAS_STATUS_SUCCESS) {
+      std::fprintf(stderr, "calib capture failed: hipblasCreate failed\n");
+      return 1;
+    }
+
+    auto tap = [](void* user, int layer, hy4::CalibPoint pt, const void* data,
+                  const std::int32_t* ids, const float* route_w,
+                  std::uint32_t rows, std::uint32_t cols, hipStream_t st) {
+      auto* s = static_cast<CalibState*>(user);
+      if (s->failed) return;
+      char pfx[32];
+      if (layer >= 0) std::snprintf(pfx, sizeof(pfx), "layer_%02d", layer);
+      else std::snprintf(pfx, sizeof(pfx), "head");
+
+      switch (pt) {
+        case hy4::CalibPoint::kAttnIn:
+          s->AccumGram(std::string(pfx) + "_H_attn_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kWqAOut:
+          s->AccumGram(std::string(pfx) + "_H_wqa_out.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kWoInHalf:
+          s->AccumGram(std::string(pfx) + "_H_wo_blk1024.f32", data, true, rows, cols, 1024, st);
+          break;
+        case hy4::CalibPoint::kFfnIn:
+          s->AccumGram(std::string(pfx) + "_H_ffn_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kL0DownHalf:
+          s->AccumGram(std::string(pfx) + "_H_l0down_blk1536.f32", data, true, rows, cols, 1536, st);
+          break;
+        case hy4::CalibPoint::kShexpDownHalf:
+          s->AccumGram(std::string(pfx) + "_H_shexp_down.f32", data, true, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kRoutedUpHalf:
+          s->AccumGram(std::string(pfx) + "_H_routed_up.f32", data, true, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kHeadIn:
+          s->AccumGram("head_H_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kMoeLatent: {
+          const std::size_t lat_bytes = std::size_t{rows} * cols * 2;
+          const std::size_t slots = std::size_t{rows} * s->n_expert_used;
+          std::vector<std::uint16_t> hLat(std::size_t{rows} * cols);
+          std::vector<std::int32_t> hIds32(slots);
+          std::vector<float> hRw(slots);
+          if (hipMemcpyAsync(hLat.data(), data, lat_bytes, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipMemcpyAsync(hIds32.data(), ids, slots * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipMemcpyAsync(hRw.data(), route_w, slots * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
+              hipStreamSynchronize(st) != hipSuccess) {
+            s->RecordFail("HIP copy/sync failed on MoE capture " + std::string(pfx));
+            return;
+          }
+          std::vector<std::int16_t> hIds16(slots);
+          for (std::size_t i = 0; i < slots; ++i) {
+            if (!std::isfinite(hRw[i])) {
+              s->RecordFail("non-finite routing weight on " + std::string(pfx));
+              return;
+            }
+            hIds16[i] = static_cast<std::int16_t>(hIds32[i]);
+          }
+          auto append_checked = [&](const std::string& path, const void* buf,
+                                    std::size_t nbytes) -> bool {
+            std::ofstream os(path, std::ios::binary | std::ios::app);
+            os.write(reinterpret_cast<const char*>(buf),
+                     static_cast<std::streamsize>(nbytes));
+            os.flush();
+            if (!os.good()) {
+              s->RecordFail("write failed: " + path);
+              return false;
+            }
+            return true;
+          };
+          if (!append_checked(s->dir + "/" + pfx + "_moe_lat.f16", hLat.data(), lat_bytes) ||
+              !append_checked(s->dir + "/" + pfx + "_moe_ids.i16", hIds16.data(), slots * 2) ||
+              !append_checked(s->dir + "/" + pfx + "_moe_rw.f32", hRw.data(), slots * 4)) {
+            return;
+          }
+          if (layer == 1) s->moe_tokens += rows;
+          break;
+        }
+      }
+    };
+
+    // Remove any stale appended MoE files before capture
+    for (std::uint32_t il = 0; il < model->config().n_layer; ++il) {
+      char pfx[32];
+      std::snprintf(pfx, sizeof(pfx), "layer_%02u", il);
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_lat.f16");
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_ids.i16");
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_rw.f32");
+    }
+
+    const std::uint32_t chunk_len = 2048;
+    const std::size_t n_chunks = (prompt.size() + chunk_len - 1) / chunk_len;
+    const auto ct0 = std::chrono::steady_clock::now();
+    for (std::size_t ch = 0; ch < n_chunks; ++ch) {
+      const std::size_t off = ch * chunk_len;
+      const std::size_t len = std::min<std::size_t>(chunk_len, prompt.size() - off);
+      auto s = model->CreateSession(static_cast<std::uint32_t>(len + 16), &error);
+      if (!s) {
+        std::fprintf(stderr, "calib session failed: %s\n", error.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
+      s->SetCalibTap(tap, &cs);
+      std::span<const std::int32_t> span(prompt.data() + off, len);
+      if (!s->Evaluate(span, nullptr, false, &error, true)) {
+        std::fprintf(stderr, "calib evaluate failed: %s\n", error.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
+      if (cs.failed) {
+        std::fprintf(stderr, "calib tap failed on chunk %zu/%zu: %s\n",
+                     ch + 1, n_chunks, cs.err_msg.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
+      std::fprintf(stderr, "calib chunk %zu/%zu (%zu toks) done (%.1f s)\n",
+                   ch + 1, n_chunks, len, Seconds(ct0, std::chrono::steady_clock::now()));
+    }
+
+    // Flush normalized (divided by token count) FP32 dense Hessians to disk!
+    for (const auto& [name, acc] : cs.hess) {
+      const double inv = 1.0 / std::max<double>(1.0, static_cast<double>(cs.counts[name]));
+      std::vector<float> out(acc.size());
+      for (std::size_t i = 0; i < acc.size(); ++i) out[i] = static_cast<float>(acc[i] * inv);
+      const std::string out_path = calib_dir + "/" + name;
+      std::ofstream os(out_path, std::ios::binary);
+      os.write(reinterpret_cast<const char*>(out.data()),
+               static_cast<std::streamsize>(out.size() * sizeof(float)));
+      os.flush();
+      if (!os.good()) {
+        std::fprintf(stderr, "calib write failed: %s\n", out_path.c_str());
+        if (cs.dH) (void)hipFree(cs.dH);
+        (void)hipblasDestroy(cs.blas);
+        return 1;
+      }
+    }
+    if (cs.dH) (void)hipFree(cs.dH);
+    (void)hipblasDestroy(cs.blas);
+    std::fprintf(stderr, "calib dump complete: %zu dense Hessians + %llu MoE tokens -> %s (%.1f s)\n",
+                 cs.hess.size(), static_cast<unsigned long long>(cs.moe_tokens),
+                 calib_dir.c_str(), Seconds(ct0, std::chrono::steady_clock::now()));
+    return 0;
+  }
   if (!hidden_prefix.empty()) {
     struct All {
       std::vector<float> h;
@@ -482,6 +746,11 @@ int main(int argc, char** argv) {
            nll_clamped = 0.0;
     std::size_t count = 0, same_top = 0;
     std::vector<double> logp(vocab);
+    std::ofstream per_token;
+    if (!kl_tokens_path.empty()) {
+      per_token.open(kl_tokens_path);
+      per_token << "chunk,pos,token,kl,nll,nll_base,same_top\n";
+    }
     for (std::int32_t ch = 0; ch < n_chunk; ++ch) {
       auto s = model->CreateSession(n_ctx, &error);
       if (!s) {
@@ -545,12 +814,22 @@ int main(int argc, char** argv) {
           sum_kl2 += kl * kl;
           chunk_kl += kl;
           same_top += top == top_base;
+          if (per_token.is_open()) {
+            per_token << ch << ',' << at + 1 << ',' << next << ',' << kl << ','
+                      << lse - std::max(row[next], mx - 16.0f) << ','
+                      << -(scale * q[next] + min_lp) << ','
+                      << (top == top_base) << '\n';
+          }
           ++count;
           ++chunk_n;
         }
       }
       std::printf("chunk %d: mean KL %.5f\n", ch, chunk_kl / static_cast<double>(chunk_n));
       std::fflush(stdout);
+    }
+    if (!kl_tokens_path.empty() && !per_token.flush()) {
+      std::fprintf(stderr, "cannot write %s\n", kl_tokens_path.c_str());
+      return 1;
     }
     const double mean = sum_kl / static_cast<double>(count);
     const double err = std::sqrt((sum_kl2 / static_cast<double>(count) - mean * mean) / static_cast<double>(count));
@@ -660,5 +939,22 @@ int main(int argc, char** argv) {
   for (const auto t : out) std::printf(" %d", t);
   std::printf("\n");
   if (gen > 0) std::printf("decode %d tokens in %.3f s (%.2f tok/s)\n", gen, Seconds(g0, g1), gen / Seconds(g0, g1));
+  if (screen_gen > 0) {
+    std::vector<std::int32_t> sout;
+    const auto s0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < screen_gen; ++i) {
+      sout.push_back(next);
+      const std::int32_t tok[1] = {next};
+      if (!session->Step(tok, &error)) {
+        std::fprintf(stderr, "screen-decode failed: %s\n", error.c_str());
+        return 1;
+      }
+      const auto am = session->LastArgmax();
+      next = am ? *am : Argmax(session->LastLogits().data(), vocab);
+    }
+    const auto s1 = std::chrono::steady_clock::now();
+    std::printf("screen-decode %d tokens in %.3f s (%.2f tok/s)\n", screen_gen,
+                Seconds(s0, s1), screen_gen / Seconds(s0, s1));
+  }
   return 0;
 }

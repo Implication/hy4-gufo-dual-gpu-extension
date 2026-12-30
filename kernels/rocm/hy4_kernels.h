@@ -216,6 +216,14 @@ int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
                    uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
                    uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
 
+/* Same as hy4_mla_absorb, fusing interleaved 3D M-RoPE on the n_rot tail of q
+ * into the binary16 copy (avoids a separate Rope pass over q). */
+int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
+                        const int32_t* pos, const int32_t* pos_hw, float base,
+                        uint16_t* out, uint32_t n, uint32_t heads,
+                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
+                        hipStream_t stream);
+
 /* Rotates consecutive pairs (rope type NORM) of the last n_rot values of
  * each of `heads` rows per token: row (t, h) starts at x + t * tok_stride +
  * h * head_stride + offset; pair i at position pos[t] turns by pos *
@@ -469,21 +477,31 @@ int hy4_argmax_rows(const float* x, uint32_t rows, uint32_t dim, float* work,
                     int32_t* out, hipStream_t stream);
 
 /* Exact device sampling on one resident logit row [dim], adapted from
- * ds41-gufo-extension (ds41_v41_sample_row). `mask` (nullable) is a device
- * packed bitmask of (dim + 31) / 32 words where bit (i & 31) of mask[i >> 5]
- * admits token i. With temperature <= 0, selects the masked finite argmax;
- * with temperature > 0, draws from FP64 softmax(logits / temperature) with
- * uniform u in [0, 1). `scratch` holds HY4_SAMPLE_SCRATCH_BYTES device bytes;
- * writes *out (host) and synchronizes stream. */
-#define HY4_SAMPLE_SCRATCH_BYTES 4096u
+ * ds41-gufo-extension (ds41_v41_sample_row, E131). `mask` (nullable) is a
+ * device bitmask of (dim + 31) / 32 words: bit (i & 31) of word i >> 5 admits
+ * token i. With temperature <= 0, selects the masked finite argmax; with
+ * temperature > 0, draws from softmax(logits / temperature) as hy4_head_select
+ * does for `seed`. out->argmax is the unmasked, noise-free argmax. `scratch`
+ * holds HY4_SAMPLE_SCRATCH_BYTES device bytes; writes *out (host) and
+ * synchronizes stream. */
+#define HY4_SAMPLE_SCRATCH_BYTES 65536u
 struct hy4_sample_result {
   int32_t token;
   int32_t degenerate;
   int32_t argmax;
 };
 int hy4_sample_row(const float* logits, uint32_t dim, const uint32_t* mask,
-                   float temperature, double u, void* scratch,
+                   float temperature, uint64_t seed, void* scratch,
                    struct hy4_sample_result* out, hipStream_t stream);
+/* Filtered device sampling on one resident logit row [dim] (top_k, top_p,
+ * min_p in Gufo's order) using Gumbel-max for `seed` over the surviving set.
+ * Sets out->degenerate = 1 when no row qualifies or too many candidates survive
+ * the threshold (caller falls back to host Gumbel-max on the same seed). */
+int hy4_sample_row_filtered(const float* logits, uint32_t dim,
+                            const uint32_t* mask, float temperature,
+                            int32_t top_k, float top_p, float min_p,
+                            int32_t min_keep, uint64_t seed, void* scratch,
+                            struct hy4_sample_result* out, hipStream_t stream);
 /* dst [blocks] = Q8_0 blocks of src [blocks * 32] binary16 values:
  * d = max |v| / 127 (binary16), q = v / d rounded to nearest even. */
 int hy4_quantize_q8_0_half(const uint16_t* src, uint64_t blocks, void* dst,
@@ -510,6 +528,12 @@ int hy4_sgemm_nt(const float* x, const float* w, float* y, uint32_t n,
  * equals hy4_sgemm_nt on the widened weights. */
 int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
                       uint32_t m, uint32_t k, hipStream_t stream);
+/* Fast 2-pass (hi+lo) BF16 WMMA projection of FP32 x [n][k] against BF16 w
+ * [m][k] (~16-bit mantissa precision, ~1e-5 relative error) for batched
+ * routers. k must be a multiple of 32. */
+int hy4_gemm_nt_bf16_wmma(const float* x, const uint16_t* w, float* y,
+                          uint32_t n, uint32_t m, uint32_t k,
+                          hipStream_t stream);
 /* hy4_sgemm_nt for binary16 w, which also widens exactly to FP32. */
 int hy4_sgemm_nt_f16(const float* x, const uint16_t* w, float* y, uint32_t n,
                      uint32_t m, uint32_t k, hipStream_t stream);
@@ -538,6 +562,15 @@ int hy4_f16_dense(int type, const void* w, const void* x, void* out, uint32_t m,
 int hy4_f16_dense_gated(int type, const void* w, const void* x, void* out,
                         uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
                         uint32_t io, const float* gate, hipStream_t stream);
+/* Q8_0 grouped FP16-input dense projection with fused sigmoid gate and HaloTQ
+ * WHT-128 INT8 quantization directly into (out_q, out_s), eliminating the
+ * intermediate FP16 buffer and standalone quantize pass. Requires type ==
+ * HY4_TYPE_Q8_0, m == 256, k % 64 == 0. When gate_f16 != 0, `gate` holds
+ * pre-sigmoided FP16 values instead of FP32 pre-activation logits. */
+int hy4_f16_dense_gated_wht128(int type, const void* w, const uint16_t* x,
+                               uint32_t* out_q, float* out_s, const void* gate,
+                               int gate_f16, uint32_t m, uint32_t n, uint32_t k,
+                               uint32_t groups, hipStream_t stream);
 /* out1 = W1 x and out2 = W2 x in one launch, the same results as two
  * hy4_f16_dense calls of one group: W1 [m1][k] and W2 [m2][k] of one type. */
 int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
@@ -596,6 +629,12 @@ int hy4_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
 #define HY4_HEAD_SCREEN_TOKENS 16
 #define HY4_HEAD_SCREEN_MAX_ROWS 262144
 uint64_t hy4_head_sketch_bytes(uint32_t rows);
+/* logits[i] += temperature * the noise hy4_head_select gives the token of row i
+ * for `seed`: token i below `head`, ids[i - head] in the `later` rows after it.
+ * A drafter whose logits get the target's noise tends to pick its draw. */
+int hy4_add_gumbel(float* logits, uint32_t head, const int32_t* ids,
+                   uint32_t later, float temperature, uint64_t seed,
+                   hipStream_t stream);
 uint64_t hy4_head_screen_scratch_bytes(uint32_t rows);
 int hy4_head_sketch(const uint16_t* w, uint32_t rows, void* sketch,
                     hipStream_t stream);
@@ -605,14 +644,16 @@ int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
                     uint32_t first, uint32_t n, const uint32_t* mask,
                     float temperature, uint64_t seed, void* scratch,
                     int32_t* out, hipStream_t stream);
-/* Filtered draw from screened input `row_idx` using uniform `u` in [0, 1).
- * Supports top_k (1..256, with optional top_p and min_p) and min_p alone
- * (top_k == 0, top_p >= 1, min_keep <= 1). Writes the chosen row to `*out`,
- * or -1 when no row qualifies or too many rows survive the bound. */
+/* Filtered draw from screened input `row_idx` using Gumbel-max for `seed` over
+ * the surviving set (top_k -> top_p -> min_p in Gufo's order). Supports top_k
+ * (1..256), min_p alone, and exact certified top_p (with optional min_p).
+ * Writes the chosen row to `*out`, or -1 when no row qualifies, too many rows
+ * survive, or top_p's tail bound is inconclusive (caller falls back to exact
+ * host Gumbel-max on the same seed). */
 int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
                              uint32_t row_idx, const uint32_t* mask,
                              float temperature, int32_t top_k, float top_p,
-                             float min_p, int32_t min_keep, double u,
+                             float min_p, int32_t min_keep, uint64_t seed,
                              void* scratch, int32_t* out, hipStream_t stream);
 /* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
  * with 0 bytes) and discards them, so that they are in the last-level cache

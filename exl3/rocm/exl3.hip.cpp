@@ -390,12 +390,12 @@ __device__ __forceinline__ void GemvBody(
       auto* xsh = reinterpret_cast<__half*>(xs);
       const int blocks = chunk / 8;
       const float norm_sign = fmt::kHadamardNorm * SignOfLane();
-      for (int task = wave; task < R * blocks; task += kWaves) {
+      for (int task = wave; task < nrows * blocks; task += kWaves) {
         const int r = task / blocks;
         const int blk = task - r * blocks;
         const int c = (a0 + c0) * 16 + blk * 128 + lane * 4;
         float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-        if (r < nrows) {
+        {
           const std::uint32_t row =
               slot_list != nullptr ? static_cast<std::uint32_t>(slot_list[r])
                                    : (row0 + r);
@@ -443,33 +443,56 @@ __device__ __forceinline__ void GemvBody(
       }
     }
     __syncthreads();
-    for (int t0 = c0; t0 < c0 + chunk; t0 += kRing) {
+    const auto run_tiles = [&]<int LiveR>() {
+      for (int t0 = c0; t0 < c0 + chunk; t0 += kRing) {
 #pragma unroll
-      for (int f = 0; f < kRing; ++f) {
-        const int t = t0 + f;
-        const std::uint32_t w0 = ring[f][0];
-        const std::uint32_t w1 = ring[f][1];
-        const std::uint32_t w2 = ring[f][2];
-        load(t + kRing, ring[f]);
-        __half2 P[4];
-        DecodeLane<K>(w0, w1, w2, win.shift, P);
+        for (int f = 0; f < kRing; ++f) {
+          const int t = t0 + f;
+          const std::uint32_t w0 = ring[f][0];
+          const std::uint32_t w1 = ring[f][1];
+          const std::uint32_t w2 = ring[f][2];
+          load(t + kRing, ring[f]);
+          __half2 P[4];
+          DecodeLane<K>(w0, w1, w2, win.shift, P);
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-          const std::uint32_t* xr = xs + (r * chunk + (t - c0)) * 8;
-          std::uint32_t xa = xr[q];
-          std::uint32_t xb = xr[4 + q];
-          const __half2 ha = *reinterpret_cast<__half2*>(&xa);
-          const __half2 hb = *reinterpret_cast<__half2*>(&xb);
-          acc[r][0] = Dot2(P[0], ha, acc[r][0]);
-          acc[r][0] = Dot2(P[1], hb, acc[r][0]);
-          acc[r][1] = Dot2(P[2], ha, acc[r][1]);
-          acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+          for (int r = 0; r < LiveR; ++r) {
+            const std::uint32_t* xr = xs + (r * chunk + (t - c0)) * 8;
+            std::uint32_t xa = xr[q];
+            std::uint32_t xb = xr[4 + q];
+            const __half2 ha = *reinterpret_cast<__half2*>(&xa);
+            const __half2 hb = *reinterpret_cast<__half2*>(&xb);
+            acc[r][0] = Dot2(P[0], ha, acc[r][0]);
+            acc[r][0] = Dot2(P[1], hb, acc[r][0]);
+            acc[r][1] = Dot2(P[2], ha, acc[r][1]);
+            acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+          }
         }
       }
+    };
+    if constexpr (R > 4 && R <= 16) {
+      if (nrows <= 1)
+        run_tiles.template operator()<1>();
+      else if (nrows <= 2)
+        run_tiles.template operator()<2>();
+      else if (nrows <= 4)
+        run_tiles.template operator()<4>();
+      else
+        run_tiles.template operator()<R>();
+    } else if constexpr (R == 4) {
+      if (nrows <= 1)
+        run_tiles.template operator()<1>();
+      else if (nrows <= 2)
+        run_tiles.template operator()<2>();
+      else
+        run_tiles.template operator()<4>();
+    } else {
+      run_tiles.template operator()<R>();
     }
   }
 #pragma unroll
   for (int r = 0; r < R; ++r) {
+    if (r >= nrows)
+      break;
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
       float v = acc[r][c];
@@ -487,6 +510,8 @@ __device__ __forceinline__ void GemvBody(
     if (q == 0) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
+        if (r >= nrows)
+          break;
         sums[r * 128 + col] = acc[r][0];
         sums[r * 128 + col + 8] = acc[r][1];
       }
@@ -594,8 +619,34 @@ struct GroupArgs {
   int count;
 };
 
+/// Fast zero-spill 2-job dense group kernel when both jobs share K (covers
+/// MatVecPair: q_a+kv_a, gate_shexp+up_shexp, etc. with 0 B scratch!).
+template<int K, int R>
+__global__ void __launch_bounds__(kBlockThreads) Exl3GemvGroupDense2Kernel(
+    LinearArgs j0, LinearArgs j1, unsigned start1, unsigned g0, unsigned g1) {
+  __shared__ std::uint32_t xs[kStageWords];
+  __shared__ unsigned last_split;
+  constexpr int kRing = (R == 1) ? 4 : kNarrowRing;
+  if (blockIdx.x < start1) {
+    unsigned local = blockIdx.x;
+    const unsigned group = local % g0;
+    local /= g0;
+    const unsigned split = local % static_cast<unsigned>(j0.splits);
+    const unsigned zb = local / static_cast<unsigned>(j0.splits);
+    GemvBody<K, R, kRing>(j0, group, split, zb, g0, xs, last_split);
+  } else {
+    unsigned local = blockIdx.x - start1;
+    const unsigned group = local % g1;
+    local /= g1;
+    const unsigned split = local % static_cast<unsigned>(j1.splits);
+    const unsigned zb = local / static_cast<unsigned>(j1.splits);
+    GemvBody<K, R, kRing>(j1, group, split, zb, g1, xs, last_split);
+  }
+}
+
 /// Dense jobs share each decoded tile across R rows; expert jobs take one
-/// row per block.
+/// row per block. Uses static job dispatch to avoid dynamic array indexing of
+/// the by-value GroupArgs struct (which previously spilled 736 B to scratch).
 template<int R>
 __global__ void __launch_bounds__(kBlockThreads)
     Exl3GemvGroupKernel(GroupArgs g) {
@@ -604,42 +655,52 @@ __global__ void __launch_bounds__(kBlockThreads)
   int j = 0;
   while (j + 1 < g.count && blockIdx.x >= g.start[j + 1])
     ++j;
-  const LinearArgs& a = g.job[j];
-  const unsigned groups = g.groups[j];
-  unsigned local = blockIdx.x - g.start[j];
-  const unsigned group = local % groups;
-  local /= groups;
-  const unsigned split = local % static_cast<unsigned>(a.splits);
-  const unsigned zb = local / static_cast<unsigned>(a.splits);
-  const auto body = [&]<int K>() {
-    if (a.ids != nullptr)
-      GemvBody<K, 1, 8>(a, group, split, zb, groups, xs, last_split);
-    else
-      GemvBody<K, R, R == 1 ? 4 : kNarrowRing>(a, group, split, zb, groups, xs,
-                                               last_split);
+  const auto run_job = [&](const LinearArgs& a, unsigned start_j,
+                           unsigned groups, int kj) {
+    unsigned local = blockIdx.x - start_j;
+    const unsigned group = local % groups;
+    local /= groups;
+    const unsigned split = local % static_cast<unsigned>(a.splits);
+    const unsigned zb = local / static_cast<unsigned>(a.splits);
+    const auto body = [&]<int K>() {
+      if (a.ids != nullptr)
+        GemvBody<K, 1, 8>(a, group, split, zb, groups, xs, last_split);
+      else
+        GemvBody<K, R, R == 1 ? 4 : kNarrowRing>(a, group, split, zb, groups,
+                                                 xs, last_split);
+    };
+    switch (kj) {
+      case 2:
+        body.template operator()<2>();
+        break;
+      case 3:
+        body.template operator()<3>();
+        break;
+      case 4:
+        body.template operator()<4>();
+        break;
+      case 5:
+        body.template operator()<5>();
+        break;
+      case 6:
+        body.template operator()<6>();
+        break;
+      case 7:
+        body.template operator()<7>();
+        break;
+      default:
+        body.template operator()<8>();
+        break;
+    }
   };
-  switch (g.k[j]) {
-    case 2:
-      body.template operator()<2>();
-      break;
-    case 3:
-      body.template operator()<3>();
-      break;
-    case 4:
-      body.template operator()<4>();
-      break;
-    case 5:
-      body.template operator()<5>();
-      break;
-    case 6:
-      body.template operator()<6>();
-      break;
-    case 7:
-      body.template operator()<7>();
-      break;
-    default:
-      body.template operator()<8>();
-      break;
+  if (j == 0) {
+    run_job(g.job[0], g.start[0], g.groups[0], g.k[0]);
+  } else if (j == 1) {
+    run_job(g.job[1], g.start[1], g.groups[1], g.k[1]);
+  } else if (j == 2) {
+    run_job(g.job[2], g.start[2], g.groups[2], g.k[2]);
+  } else {
+    run_job(g.job[3], g.start[3], g.groups[3], g.k[3]);
   }
 }
 
@@ -730,16 +791,15 @@ int Splits(const Exl3Weights& w, bool experts) {
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-constexpr int kGemmWaves = 8;  // 16-column blocks: 128 output columns
-constexpr int kFusedWaves =
-    16;  // fused-input GEMM: 512 output columns (3x512 = 1536)
-constexpr int kGemmTiles = 8;  // fused: 16-row token tiles, 128 rows
-// Transformed-input and scratch GEMMs: 128 rows. Transformed-input blocks
-// (down) give each wave two column blocks, so each LDS B fragment feeds two
-// WMMAs: one block per wave at 256 rows waits on its B fragments.
+constexpr int kGemmWaves = 8;   // 16-column blocks: 128 output columns
+constexpr int kFusedWaves = 8;  // RT=4 fused: 128 cols x 64 rows -> 3 blks/CU
+constexpr int kFusedLargeWaves =
+    16;  // RT=8 fused (M>256): 256 cols x 128 rows -> no weight double-load
+constexpr int kGemmTiles = 4;  // 64-row sub-tiles for routed M<=256
+// Transformed-input and dense GEMMs: 128 rows, 128 cols (135 VGPRs, 2 blks/CU).
 constexpr int kTransformedTiles = 8;
-constexpr int kDownBlocks = 2;
-static_assert(kExl3GemmRows == kGemmTiles * 16 &&
+constexpr int kDownBlocks = 1;
+static_assert(kExl3GemmRows % (kGemmTiles * 16) == 0 &&
               kExl3TransformedGemmRows == kTransformedTiles * 16);
 
 struct GemmArgs {
@@ -751,6 +811,7 @@ struct GemmArgs {
   std::uint32_t ldy;
   std::uint32_t rows;
   Exl3GemmRoute route;
+  std::uint32_t split_k{1};
 };
 
 /// The 8 trellis states lane l decodes for the WMMA A operand of one tile:
@@ -806,7 +867,8 @@ __device__ __forceinline__ void LdsBarrier() {
 /// dword exchanges the halves. D = Y^T: lane l holds column 2i + l/16 of
 /// the block, row l % 16 of the tile.
 template<int K, bool Fused, int W, int CB, int RT>
-__global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
+__global__ void __launch_bounds__(W * 32, RT == 4 ? 3 : (W == 16 ? 1 : 2))
+    Exl3GemmKernel(GemmArgs g) {
   constexpr int kBlocks = CB;  // column blocks per wave
   // 64 inputs per step keep the block within half the LDS, so two blocks
   // share a CU. Fused steps are one 128-input Hadamard block.
@@ -839,11 +901,18 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
   int begin = 0;
   int end = 0;
   if (g.route.tiles != nullptr) {
-    const std::int32_t item = g.route.tiles[blockIdx.y];
+    constexpr int kRouteTileRows =
+        Fused ? static_cast<int>(kExl3GemmRows)
+              : static_cast<int>(kExl3TransformedGemmRows);
+    constexpr int kSubs = kRouteTileRows / (RT * 16);
+    const int item_idx = static_cast<int>(blockIdx.y) / kSubs;
+    const int sub = static_cast<int>(blockIdx.y) % kSubs;
+    const std::int32_t item = g.route.tiles[item_idx];
     if (item < 0)
       return;
     expert = static_cast<std::uint32_t>(item & 0xFFFF);
-    begin = g.route.bounds[expert] + (item >> 16) * RT * 16;
+    begin = g.route.bounds[expert] + (item >> 16) * kRouteTileRows +
+            sub * RT * 16;
     end = min(g.route.bounds[expert + 1], begin + RT * 16);
   } else {
     begin = static_cast<int>(blockIdx.y) * RT * 16;
@@ -914,11 +983,24 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
     for (int i = 0; i < 8; ++i)
       w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs[u], voff[i], so, 0);
   };
+  // Optional Split-K along input dimension (dense non-fused GEMMs only).
+  const int k_total = static_cast<int>(g.w.in);
+  const int k_splits = (!Fused && g.split_k > 1U)
+                           ? static_cast<int>(g.split_k)
+                           : 1;
+  const int k_per_split = (k_total / kStep / k_splits) * kStep;
+  const int k_start = static_cast<int>(blockIdx.z) * k_per_split;
+  const int k_end = (static_cast<int>(blockIdx.z) + 1 == k_splits)
+                        ? k_total
+                        : (k_start + k_per_split);
+  const int a_start = k_start / 16;
+  const int a_end = k_end / 16;
 #pragma unroll
   for (int u = 0; u < kBlocks; ++u)
 #pragma unroll
     for (int f = 0; f < kAhead; ++f)
-      load_tile(u, f, ring[u][f]);
+      if (a_start + f < a_end)
+        load_tile(u, a_start + f, ring[u][f]);
   // Each thread's staged rows, resolved once: rows past the tile read 0.
   int stage_row[kStageLoads];
 #pragma unroll
@@ -979,11 +1061,14 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
   // Wht128Signed's lane sign, folded into the normalization (exact).
   const float norm_sign = fmt::kHadamardNorm * SignOfLane();
   if constexpr (Fused)
-    load_fused(0);
+    load_fused(k_start);
   else
-    load_stage(0);
-  for (int k0 = 0; k0 < static_cast<int>(g.w.in); k0 += kStep) {
-    __syncthreads();
+    load_stage(k_start);
+  for (int k0 = k_start; k0 < k_end; k0 += kStep) {
+    if constexpr (Fused && RT == 8)
+      __syncthreads();
+    else
+      LdsBarrier();
     if constexpr (Fused) {
       const __half2 s01 = *reinterpret_cast<const __half2*>(&raw_suh.x);
       const __half2 s23 = *reinterpret_cast<const __half2*>(&raw_suh.y);
@@ -1019,22 +1104,25 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
                                   (i % kParts) * 8) = staged[n];
       }
     }
-    __syncthreads();
-    if (k0 + kStep < static_cast<int>(g.w.in)) {
+    if constexpr (Fused && RT == 8)
+      __syncthreads();
+    else
+      LdsBarrier();
+    if (k0 + kStep < k_end) {
       if constexpr (Fused)
         load_fused(k0 + kStep);
       else
         load_stage(k0 + kStep);
     }
-#pragma unroll
-    for (int kk = 0; kk < kTilesPerChunk; ++kk) {
+    const auto run_kk = [&](int kk) {
       const int a = k0 / 16 + kk;
       v16h af[kBlocks];
 #pragma unroll
       for (int u = 0; u < kBlocks; ++u) {
         std::uint32_t own[4];
         DecodeAHalf<K>(ring[u][kk % kAhead], win, own);
-        load_tile(u, a + kAhead, ring[u][kk % kAhead]);
+        if (a + kAhead < a_end)
+          load_tile(u, a + kAhead, ring[u][kk % kAhead]);
         std::uint32_t frag[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1059,6 +1147,15 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
                                                                    acc[u][j]);
         }
       }
+    };
+    if constexpr (RT == 4) {
+#pragma nounroll
+      for (int kk = 0; kk < kTilesPerChunk; ++kk)
+        run_kk(kk);
+    } else {
+#pragma unroll
+      for (int kk = 0; kk < kTilesPerChunk; ++kk)
+        run_kk(kk);
     }
   }
   // Output transform per 16-row tile through the staging buffer: [row]
@@ -1151,7 +1248,11 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
 #pragma unroll
       for (int i = 0; i < 4; ++i)
         v[i] *= sv[n][i];
-      const std::size_t at = static_cast<std::size_t>(row[n]) * g.ldy + c;
+      const std::size_t at =
+          (static_cast<std::size_t>(blockIdx.z) * g.rows +
+           static_cast<std::size_t>(row[n])) *
+              g.ldy +
+          c;
       if (g.out.gate != nullptr) {
         // SwiGLU (with optional clamp and routed weight) into the next
         // projection's F16 inputs.
@@ -1203,6 +1304,41 @@ __global__ void __launch_bounds__(W * 32) Exl3GemmKernel(GemmArgs g) {
         *reinterpret_cast<float4*>(g.y + at) = float4{v[0], v[1], v[2], v[3]};
       }
     }
+  }
+}
+
+/// Deterministic reduction across Split-K slices written by Exl3GemmKernel
+/// into scratch.partial[split][row][col].
+__global__ void __launch_bounds__(256)
+    Exl3SplitKReduceKernel(const float* partial, float* y, __half* y_half,
+                           std::uint32_t rows, std::uint32_t out,
+                           std::uint32_t ldy, std::uint32_t splits) {
+  const std::uint32_t idx = blockIdx.x * 256U + threadIdx.x;
+  const std::uint32_t vecs_per_row = out >> 2;
+  const std::uint32_t total = rows * vecs_per_row;
+  if (idx >= total)
+    return;
+  const std::uint32_t r = idx / vecs_per_row;
+  const std::uint32_t c4 = (idx % vecs_per_row) << 2;
+  const std::size_t stride = static_cast<std::size_t>(rows) * out;
+  const std::size_t base = static_cast<std::size_t>(r) * out + c4;
+  float4 sum = *reinterpret_cast<const float4*>(partial + base);
+  for (std::uint32_t s = 1; s < splits; ++s) {
+    const float4 v =
+        *reinterpret_cast<const float4*>(partial + s * stride + base);
+    sum.x += v.x;
+    sum.y += v.y;
+    sum.z += v.z;
+    sum.w += v.w;
+  }
+  const std::size_t dst = static_cast<std::size_t>(r) * ldy + c4;
+  if (y_half != nullptr) {
+    const __half2 h[2] = {__floats2half2_rn(sum.x, sum.y),
+                          __floats2half2_rn(sum.z, sum.w)};
+    *reinterpret_cast<uint2*>(y_half + dst) =
+        *reinterpret_cast<const uint2*>(h);
+  } else {
+    *reinterpret_cast<float4*>(y + dst) = sum;
   }
 }
 
@@ -1523,9 +1659,9 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                                : experts || n == 1 ? 1
                                : n <= 2            ? 2
                                : n <= 4            ? 4
-                               : n > static_cast<std::uint32_t>(kExl3GemvRows)
-                                   ? static_cast<int>(kExl3GemvWideRows)
-                                   : static_cast<int>(kExl3GemvRows);
+                               : n <= 8            ? 8
+                               : n <= 16           ? 16
+                                                   : static_cast<int>(kExl3GemvWideRows);
     switch (w.k) {
       case 2:
         LaunchGemv<2>(a, rows_per_block, stream);
@@ -1698,6 +1834,43 @@ bool Exl3LinearGroup(const Exl3Job* jobs, int count, const Exl3Scratch& scratch,
   if (partial > scratch.partial_elems ||
       (done > 0 && (scratch.done == nullptr || done > scratch.done_elems)))
     return false;
+  if (count == 2 && g.job[0].ids == nullptr && g.job[1].ids == nullptr &&
+      g.k[0] == g.k[1]) {
+    auto launch2 = [&]<int K>() {
+      switch (R) {
+        case 1:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 1>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        case 2:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 2>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        case 4:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 4>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+        default:
+          hipLaunchKernelGGL((Exl3GemvGroupDense2Kernel<K, 8>), dim3(blocks),
+                             dim3(kBlockThreads), 0, stream, g.job[0], g.job[1],
+                             g.start[1], g.groups[0], g.groups[1]);
+          break;
+      }
+    };
+    switch (g.k[0]) {
+      case 2: launch2.template operator()<2>(); break;
+      case 3: launch2.template operator()<3>(); break;
+      case 4: launch2.template operator()<4>(); break;
+      case 5: launch2.template operator()<5>(); break;
+      case 6: launch2.template operator()<6>(); break;
+      case 7: launch2.template operator()<7>(); break;
+      default: launch2.template operator()<8>(); break;
+    }
+    return hipGetLastError() == hipSuccess;
+  }
   switch (R) {
     case 1:
       hipLaunchKernelGGL(Exl3GemvGroupKernel<1>, dim3(blocks),
@@ -1719,6 +1892,21 @@ bool Exl3LinearGroup(const Exl3Job* jobs, int count, const Exl3Scratch& scratch,
   return hipGetLastError() == hipSuccess;
 }
 
+/// K slices of a dense GEMM. The attention output (8192 or 16384 inputs, 3072
+/// outputs: 24 blocks) leaves a tail wave on gfx1151's 20 WGPs in passes of one
+/// row tile, so it splits in two along K. This depends on the shape and the
+/// scratch alone, never on the rows: slices round differently from one sum, and
+/// a row's result must not depend on its pass. More slices, or slices of the
+/// other narrow projections, cost long passes more than they save short ones.
+static std::uint32_t GemmSplitK(const Exl3Weights& w,
+                                const Exl3Scratch& scratch) {
+  constexpr std::size_t kSplits = 2;
+  const bool split =
+      w.in >= 8192U && w.out <= 24U * 128U && scratch.partial != nullptr &&
+      kSplits * kExl3TransformedGemmRows * w.out <= scratch.partial_elems;
+  return split ? kSplits : 1U;
+}
+
 bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                     std::uint32_t x_div, const std::int32_t* ids,
                     std::uint32_t x_rows, float* y, std::uint32_t ldy,
@@ -1736,12 +1924,18 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
           : (rows + kExl3TransformedGemmRows - 1) / kExl3TransformedGemmRows;
   if (row_tiles == 0 || x_rows == 0)
     return true;
-  if (route.tiles == nullptr &&
-      static_cast<std::size_t>(x_rows) * w.in > scratch.xh_elems) {
+  const std::uint32_t split_k =
+      route.tiles == nullptr && out.gate == nullptr && out.next_suh == nullptr
+          ? GemmSplitK(w, scratch)
+          : 1U;
+  std::size_t fit = scratch.xh_elems / w.in;
+  if (split_k > 1U)
+    fit = std::min(fit, scratch.partial_elems /
+                            (static_cast<std::size_t>(split_k) * w.out));
+  if (route.tiles == nullptr && x_rows > fit) {
     // Dense rows run in chunks of whole tiles that fit the scratch.
-    const auto chunk = static_cast<std::uint32_t>(scratch.xh_elems / w.in /
-                                                  kExl3TransformedGemmRows *
-                                                  kExl3TransformedGemmRows);
+    const auto chunk = static_cast<std::uint32_t>(
+        fit / kExl3TransformedGemmRows * kExl3TransformedGemmRows);
     if (chunk == 0 || x_div != 1 || ids != nullptr)
       return false;
     for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
@@ -1767,95 +1961,195 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
     if (route.tiles == nullptr || out.x_half == nullptr)
       return false;
     const GemmArgs g{w, out.x_half, w.in, out, y, ldy, rows, route};
-    const dim3 grid((w.out + kGemmWaves * kDownBlocks * 16 - 1) /
-                        (kGemmWaves * kDownBlocks * 16),
-                    row_tiles);
-    const dim3 block(kGemmWaves * 32);
-    // Fused blocks cover 640 columns, so each row is transformed once per
-    // 640 outputs.
-    const dim3 fgrid((w.out + kFusedWaves * 32 - 1) / (kFusedWaves * 32),
-                     row_tiles);
-    const dim3 fblock(kFusedWaves * 32);
+    // For routed M <= 256 (<= 4096 slots, avg <= 32 rows/expert), 64-row RT=4
+    // sub-tiles rarely split an expert and unlock 3 blocks/CU (101-124 VGPRs).
+    // For larger chunks (e.g. M = 512, avg 64 rows/expert), use full 128-row
+    // RT=8 tiles so experts with 65..128 rows never double-load weights.
+    const bool use_rt4 = (rows <= 4096U);
     if (out.x_transformed) {
+      const dim3 block(kGemmWaves * 32);
+      const std::uint32_t gx = (w.out + kGemmWaves * kDownBlocks * 16 - 1) /
+                               (kGemmWaves * kDownBlocks * 16);
+      if (use_rt4) {
+        const dim3 grid(gx, row_tiles * (kExl3TransformedGemmRows /
+                                         (kGemmTiles * 16)));
+        switch (w.k) {
+          case 2:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 3:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 4:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 5:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 6:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 7:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 8:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks, kGemmTiles>),
+                grid, block, 0, stream, g);
+            break;
+          default:
+            return false;
+        }
+      } else {
+        const dim3 grid(gx, row_tiles);
+        switch (w.k) {
+          case 2:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 3:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 4:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 5:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 6:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 7:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          case 8:
+            hipLaunchKernelGGL(
+                (Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks,
+                                kTransformedTiles>),
+                grid, block, 0, stream, g);
+            break;
+          default:
+            return false;
+        }
+      }
+      return hipGetLastError() == hipSuccess;
+    }
+    if (use_rt4) {
+      const dim3 fgrid((w.out + kFusedWaves * 16 - 1) / (kFusedWaves * 16),
+                       row_tiles * (kExl3GemmRows / (kGemmTiles * 16)));
+      const dim3 fblock(kFusedWaves * 32);
       switch (w.k) {
         case 2:
-          hipLaunchKernelGGL((Exl3GemmKernel<2, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<2, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 3:
-          hipLaunchKernelGGL((Exl3GemmKernel<3, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<3, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 4:
-          hipLaunchKernelGGL((Exl3GemmKernel<4, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<4, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 5:
-          hipLaunchKernelGGL((Exl3GemmKernel<5, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<5, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 6:
-          hipLaunchKernelGGL((Exl3GemmKernel<6, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<6, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 7:
-          hipLaunchKernelGGL((Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<7, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         case 8:
-          hipLaunchKernelGGL((Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks,
-                                             kTransformedTiles>),
-                             grid, block, 0, stream, g);
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<8, true, kFusedWaves, 1, kGemmTiles>), fgrid,
+              fblock, 0, stream, g);
           break;
         default:
           return false;
       }
-      return hipGetLastError() == hipSuccess;
-    }
-    switch (w.k) {
-      case 2:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<2, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 3:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<3, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 4:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<4, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 5:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<5, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 6:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<6, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 7:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<7, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      case 8:
-        hipLaunchKernelGGL(
-            (Exl3GemmKernel<8, true, kFusedWaves, 2, kGemmTiles>), fgrid,
-            fblock, 0, stream, g);
-        break;
-      default:
-        return false;
+    } else {
+      const dim3 fgrid(
+          (w.out + kFusedLargeWaves * 16 - 1) / (kFusedLargeWaves * 16),
+          row_tiles);
+      const dim3 fblock(kFusedLargeWaves * 32);
+      switch (w.k) {
+        case 2:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<2, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 3:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<3, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 4:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<4, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 5:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<5, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 6:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<6, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 7:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<7, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        case 8:
+          hipLaunchKernelGGL(
+              (Exl3GemmKernel<8, true, kFusedLargeWaves, 1, kTransformedTiles>),
+              fgrid, fblock, 0, stream, g);
+          break;
+        default:
+          return false;
+      }
     }
     return hipGetLastError() == hipSuccess;
   }
@@ -1865,9 +2159,18 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
   const std::uint32_t in_items = x_rows * (w.in / 128);
   hipLaunchKernelGGL(Exl3InputKernel, dim3((in_items + kWaves - 1) / kWaves),
                      dim3(kBlockThreads), 0, stream, in);
-  const GemmArgs g{w, scratch.xh, w.in, out, y, ldy, rows, route};
+  Exl3GemmOut gemm_out = out;
+  float* gemm_y = y;
+  std::uint32_t gemm_ldy = ldy;
+  if (split_k > 1U) {
+    gemm_out.y_half = nullptr;
+    gemm_y = scratch.partial;
+    gemm_ldy = w.out;
+  }
+  const GemmArgs g{w,      scratch.xh, w.in,  gemm_out, gemm_y,
+                   gemm_ldy, rows,     route, split_k};
   const dim3 block(kGemmWaves * 32);
-  const dim3 grid((w.out + 127) / 128, row_tiles);
+  const dim3 grid((w.out + 127) / 128, row_tiles, split_k);
   switch (w.k) {
     case 2:
       hipLaunchKernelGGL(
@@ -1906,6 +2209,12 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
       break;
     default:
       return false;
+  }
+  if (split_k > 1U) {
+    const std::uint32_t total_vecs = rows * (w.out >> 2);
+    hipLaunchKernelGGL(Exl3SplitKReduceKernel, dim3((total_vecs + 255U) / 256U),
+                       dim3(256U), 0, stream, scratch.partial, y, out.y_half,
+                       rows, w.out, ldy, split_k);
   }
   return hipGetLastError() == hipSuccess;
 }

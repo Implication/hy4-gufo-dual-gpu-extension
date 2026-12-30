@@ -78,6 +78,20 @@ not a few hundredths. Quality itself is the perplexity in
 accepted, never the reply: on the same prompts it accepts 76% of drafts on
 code and 100% on copying, as on `Q4_K_M`.
 
+## HaloTQ verify passes (2026-12-27)
+
+Up to this date HaloTQ verify passes were close to one-token decoding, not
+equal to it: one-token kernels summed float parts per lane, verify kernels an
+exact integer per 128-column group. The 7e-8 difference at layer 0 grew through
+expert selection to 10.4 on one logit. Both now reduce each group in integers
+and add the groups in the same order. On Hy4.1-flash HaloTQ v3:
+
+| check | result |
+| --- | --- |
+| `hy4flash.halotq_ops`: dense passes of 2, 3, 5, 8 and 16 rows (plain, gated, added) and MoE passes of 4 rows against one-row passes | bit-identical |
+| `--passcheck 2`, `5`, `8`, 400-token context; `4`, `8`, 3,000-token context | 0 difference |
+| greedy replies with and without DFly2.1 (three prompts, 256 tokens) | identical |
+
 ## bartowski imatrix GGUF (`Q4_K_L`, 2026-12-06)
 
 [bartowski/Hy4-flash-GGUF](https://huggingface.co/bartowski/Hy4-flash-GGUF)
@@ -129,6 +143,7 @@ prompts are.
 | --- | --- |
 | tower, same pixels: 128×96 (48 patches), 352×320 (440) | relative RMS 1.2e-3, 1.5e-3 |
 | tower, same pixels: 12 images of 48 to 160 patches | geometric mean 6.5e-4 |
+| tower since E126, same pixels, FP64 transcription on the host: 128×96, 352×320, 640×480, 1024² | 6.9e-4, 7.0e-4, 6.6e-4, 6.8e-4 |
 | resize: 1080p and 12 MP JPEG, 1024² PNG, 1000×700, 50×40 (upscaled) | same sizes; 99.7 to 100% of pixels equal, the rest off by 1 |
 | image file to rows: 1000×700 (2,816 patches), 50×40 | 2.4e-3, 6.2e-4 (min cosine 0.99994) |
 
@@ -155,11 +170,33 @@ a prompt gives identical logits however it is split into passes
 (`--chunkcheck` at tails of 800 down to 1 token, and since
 [E36](EXPERIMENTS.md#e36-prefill-attention-below-position-2048-independent-of-the-pass-2026-11-20)
 at splits below 2,048 in longer prompts), so a reply after a restore matches
-the same request served cold. Before E17 every split changed results
+the same request served cold. HaloTQ tails of up to 16 tokens did not match before
+[E129](EXPERIMENTS.md#e129-halotq-prefill-above-1000-toks-2026-12-29). Before E17 every split changed results
 from the first layer on (KL 0.006, 2% of greedy tokens flipped;
 [E6](EXPERIMENTS.md#e6-prefill-results-against-the-pass-split-2026-11-19)).
 
 ## Functional suites
+
+Hy4.1 Flash for release 0.7.0 (2026-12-29), Gufo `0b11fe10`, `--context 32768 --sessions 2`, DFly2.1 and the vision sidecar:
+
+| format | suites | result |
+| --- | --- | --- |
+| HaloTQ 4.0bpw | `discovery`, `logprobs`, `messages-image-counts`, `responses`, `stops`, `conversation`, `image-inputs`, `image-count`, `tool-images`, `structured`, `tool-streaming`, `tool-untyped`, `reasoning-separator`, `reasoning-budget`, `tools`, `sampling-defaults`, `batch`, `long-context`, `state-edges`, `cache-edits`, `cache-depth`, `cache-shared-prefix`, `system-injection`, `cache` | passed |
+| HaloTQ 4.0bpw, no drafter | `state-edges`, `logprobs`, `conversation`, `reasoning-budget`, `batch` | passed |
+| EXL3 4.0bpw | `logprobs`, `messages-image-counts`, `conversation`, `image-inputs`, `tool-images`, `structured`, `tool-untyped`, `tools`, `batch`, `cache` | passed but `tool_images_two_calls`: the model answers `#FF0000,#0000FF` instead of `red,blue` |
+| `Q4_K_M` | the same ten | passed |
+
+Some limits in the suites do not fit Hy4.1 and were raised: it reasons past the token caps of `tool-streaming`, `reasoning-budget`
+and one case of `tools`, and a 128-pixel image takes 22 tokens where `image-count` expects at least 64. `state-edges` was told that
+a drafter is loaded. `tool-native-schemas` does not apply: Hy4's call tags carry no value type, so Gufo reads `42` under a
+string-or-integer schema as a string, which `tool-untyped` covers. `logprobs` and `messages-image-counts` failed at first and
+led to two fixes (see the changelog). The suites that passed before those fixes were not run again on HaloTQ.
+
+After the EXL3 correction of 2026-12-30 ([E113](EXPERIMENTS.md#e113-split-k-for-narrow-exl3-dense-products-2026-12-26)),
+`logprobs`, `conversation`, `batch`, `long-context`, `cache-edits` and `cache` passed on EXL3, `--chunkcheck` gave 0 difference at
+splits after 100 and 255 of 512 tokens, and `--passcheck 16` was already exact.
+
+Hy4 Flash, earlier releases:
 
 Gufo's suites at `0a473ebf` (November 2026) against `gufo serve` of this build,
 with DFly2 and the vision sidecar:

@@ -3,16 +3,20 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/options.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
@@ -27,6 +31,7 @@
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
 #include "exl3/pack.hpp"
+#include "kernels/rocm/hy4_gumbel.h"
 #include "prompt_lookup.hpp"
 #include "runtime/hy4_dfly.hpp"
 #include "runtime/hy4_queued_draw.hpp"
@@ -49,15 +54,21 @@ constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::size_t kBatchTransferStreams = 16;
 // DFly2 drafts per step without --dfly-draft-tokens.
 constexpr std::int64_t kDefaultDraftTokens = 7;
-// See Hy4TextRunner::min_accept_ / min_accept_first_.
-constexpr float kDefaultMinAccept = 0.45f;
-// Slot-1 threshold at low concurrency (ns <= 2): once the 5-layer DFly2 trunk
-// pass is already paid, emitting the first draft down to ~0.30 recovers wasted
-// zero-draft rounds without over-drafting later slots.
-constexpr float kDefaultMinAcceptFirst = 0.30f;
-// Adaptive DFly2 cooldown: if a session's EWMA accepted tokens per DFly2 round
-// falls below break-even after warmup, skip DFly2 for a few steps before
-// probing again (HY4_DFLY_ADAPTIVE=0 disables).
+// Draft while the confidence head's chance that every draft so far is accepted
+// stays at least this. The head is too sure of itself on prose, and a verify
+// row costs every session of a shared pass its time, so wide ones stop sooner
+// (HY4_DFLY_MIN_ACCEPT and, for the first draft, HY4_DFLY_MIN_ACCEPT_FIRST
+// override).
+struct StopLimits {
+  float first, later;
+};
+constexpr StopLimits kStopFew{0.60f, 0.60f};  // one or two sessions
+constexpr StopLimits kStopMany{0.75f, 0.85f};
+// Adaptive DFly2 cooldown, for drafters without a confidence head: if a
+// session's EWMA accepted tokens per DFly2 round falls below break-even after
+// warmup, skip DFly2 for a few steps before probing again. With the limits
+// above, skipping costs more than it saves (HY4_DFLY_ADAPTIVE=0 or 1
+// overrides).
 constexpr float kAdaptiveMinAcceptEwma = 0.22f;
 constexpr std::uint32_t kAdaptiveWarmupRounds = 6;
 constexpr std::uint32_t kAdaptiveCooldownSteps = 4;
@@ -479,7 +490,7 @@ public:
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
     if (HasImages(request))
-      return RunnerTokens(PrepareImages(request)->tokens);
+      return RunnerTokens(PrepareImages(request, max_context_)->tokens);
     std::vector<ContentSpan> spans;
     const std::string rendered = RenderChat(request, nullptr, &spans);
     auto tokens = RunnerTokens(tokenizer_->EncodeWithSpecials(rendered, spans));
@@ -501,7 +512,7 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(const ChatRequest& request) const override {
     if (HasImages(request)) {
-      auto prompt = PrepareImages(request);
+      auto prompt = PrepareImages(request, max_context_);
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
       prepared.shared_prefix_tokens = prompt->shared_prefix_tokens;
@@ -530,8 +541,10 @@ public:
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
+    // Without a context limit: clients size prompts that don't fit yet.
     if (HasImages(request))
-      return PrepareImages(request)->tokens.size();
+      return PrepareImages(request, std::numeric_limits<std::uint32_t>::max())
+          ->tokens.size();
     return TextModelRunner::CountPromptTokens(request);
   }
 
@@ -863,13 +876,12 @@ private:
                                [](const auto& m) { return !m.images.empty(); });
   }
   [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
-      const ChatRequest& request) const {
+      const ChatRequest& request, std::uint32_t max_context) const {
     if (!vision_)
       throw std::invalid_argument(
           "image input requires the Hy4 Flash --mmproj BF16 sidecar");
-    return std::make_shared<const ImagePrompt>(
-        PrepareImagePrompt(*tokenizer_, request, vision_->Identity(),
-                           max_context_, &image_cache_));
+    return std::make_shared<const ImagePrompt>(PrepareImagePrompt(
+        *tokenizer_, request, vision_->Identity(), max_context, &image_cache_));
   }
 
   // A decode step between choosing its tokens and evaluating them: the
@@ -1011,6 +1023,41 @@ private:
 
   // DFly2's drafts for the plans that draft, in one drafter pass for all of
   // them, appended to their tokens.
+  static StopLimits StopLimitsFor(std::size_t sessions) {
+    static const auto env = [](const char* name) -> std::optional<float> {
+      const char* value = std::getenv(name);
+      return value ? std::optional(std::strtof(value, nullptr)) : std::nullopt;
+    };
+    static const auto all = env("HY4_DFLY_MIN_ACCEPT");
+    static const auto first = env("HY4_DFLY_MIN_ACCEPT_FIRST");
+    StopLimits stop = sessions <= 2 ? kStopFew : kStopMany;
+    if (all)
+      stop = {*all, *all};
+    if (first)
+      stop.first = *first;
+    return stop;
+  }
+
+  // Whether TryDeviceSample draws with hy4_head_select's Gumbel-max noise.
+  static bool DrawsWithGumbel(const sampling::SamplerState& sampler) {
+    const auto& cfg = sampler.config();
+    return cfg.temperature > 0.0f && !cfg.penalties_enabled();
+  }
+
+  // The uniforms the plan's sampler will draw after its anchor, one per draft.
+  static Drafter::Noise TargetNoise(const DecodePlan& plan) {
+    // top_k 1 takes the best token whatever the noise.
+    if (!DrawsWithGumbel(plan.work) ||
+        !plan.work.config().uses_random_sampling())
+      return {};
+    Drafter::Noise noise{.temperature = plan.work.config().temperature,
+                         .draws = {}};
+    sampling::SamplerState next = plan.work;
+    for (std::uint32_t i = 0; i < plan.draft_count; ++i)
+      noise.draws.push_back(next.Uniform());
+    return noise;
+  }
+
   void DraftPlans(std::span<DecodePlan* const> plans,
                   std::uint32_t total_budget = 0) const {
     std::vector<const Session*> sessions;
@@ -1018,6 +1065,7 @@ private:
     std::vector<std::uint32_t> counts;
     std::vector<std::vector<std::int32_t>*> drafts;
     std::vector<std::vector<std::int32_t>> forced;
+    std::vector<Drafter::Noise> noise;
     for (DecodePlan* plan : plans) {
       if (plan->draft_count == 0)
         continue;
@@ -1025,15 +1073,16 @@ private:
       anchors.push_back(plan->tokens.front());
       counts.push_back(plan->draft_count);
       forced.push_back(plan->proposals);
+      noise.push_back(TargetNoise(*plan));
       drafts.push_back(&plan->proposals);
     }
     const auto t0 = std::chrono::steady_clock::now();
     if (!sessions.empty()) {
       std::string error;
-      const float first_thr =
-          sessions.size() <= 2 ? min_accept_first_ : min_accept_;
-      if (!drafter_->DraftBatch(sessions, anchors, counts, min_accept_, drafts,
-                                &error, total_budget, first_thr, forced))
+      const StopLimits stop = StopLimitsFor(sessions.size());
+      if (!drafter_->DraftBatch(sessions, anchors, counts, stop.later, drafts,
+                                &error, total_budget, stop.first, forced,
+                                noise))
         throw std::runtime_error("Hy4 draft failed: " + error);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -1073,13 +1122,11 @@ private:
     for (std::uint32_t i = 0; i < proposals.size(); ++i) {
       std::int32_t token = 0;
       std::optional<sampling::TokenLogprobs> logprobs;
-      if (!TryDeviceSample(session, i, work, &token)) {
-        const auto logits = session.PassLogits(i);
-        token = static_cast<std::int32_t>(work.Sample(logits));
+      if (!TryDeviceSample(session, i, work, &token))
+        token = static_cast<std::int32_t>(work.Sample(session.PassLogits(i)));
+      if (const auto count = sampler.config().logprobs)
         logprobs = sampling::CollectLogprobs(
-            logits, static_cast<TextRunnerToken>(token),
-            sampler.config().logprobs);
-      }
+            session.PassLogits(i), static_cast<TextRunnerToken>(token), count);
       if (token != proposals[i]) {
         work.DeferSample(static_cast<sampling::TokenId>(token));
         break;
@@ -1247,18 +1294,128 @@ private:
     return view_match;
   }
 
+  // Host equivalent of hy4_head_select / hy4_head_sample_filtered /
+  // hy4_sample_row_filtered: applies top_k -> top_p -> min_p in Gufo's order
+  // and draws via Gumbel-max for `seed`; `mask` (nullable) admits tokens.
+  static std::optional<std::int32_t> GumbelFilteredDraw(
+      std::span<const float> logits, const std::uint32_t* mask,
+      float temperature, std::int32_t top_k, float top_p, float min_p,
+      std::int32_t min_keep, std::uint64_t seed) {
+    const bool filtered = top_k > 0 || top_p < 1.0f || min_p > 0.0f;
+    if (!filtered) {
+      std::optional<std::int32_t> best;
+      float best_score = 0.0f;
+      for (std::uint32_t i = 0; i < logits.size(); ++i) {
+        if (!std::isfinite(logits[i]) ||
+            (mask && ((mask[i >> 5] >> (i & 31)) & 1u) == 0))
+          continue;
+        const float score = logits[i] + temperature * Hy4Gumbel(seed, i);
+        if (std::isfinite(score) && (!best || score > best_score)) {
+          best = static_cast<std::int32_t>(i);
+          best_score = score;
+        }
+      }
+      return best;
+    }
+    struct Entry {
+      float score;
+      std::int32_t id;
+    };
+    std::vector<Entry> cand;
+    cand.reserve(logits.size());
+    for (std::uint32_t i = 0; i < logits.size(); ++i) {
+      if (!std::isfinite(logits[i]) ||
+          (mask && ((mask[i >> 5] >> (i & 31)) & 1u) == 0))
+        continue;
+      cand.push_back({logits[i], static_cast<std::int32_t>(i)});
+    }
+    if (cand.empty())
+      return std::nullopt;
+    // Orders the best `n` candidates, at least doubling the ordered prefix: the
+    // filters keep few of the vocabulary's rows, and sorting it all takes
+    // milliseconds.
+    std::size_t sorted = 0;
+    const auto order = [&](std::size_t n) {
+      if (n <= sorted)
+        return;
+      const auto better = [](const Entry& a, const Entry& b) {
+        return a.score != b.score ? a.score > b.score : a.id < b.id;
+      };
+      n = std::min(cand.size(), std::max({n, 2 * sorted, std::size_t{64}}));
+      const auto first = cand.begin() + static_cast<std::ptrdiff_t>(sorted);
+      const auto last = cand.begin() + static_cast<std::ptrdiff_t>(n);
+      if (last != cand.end())
+        std::nth_element(first, last, cand.end(), better);
+      std::sort(first, last, better);
+      sorted = n;
+    };
+    const std::size_t min_k =
+        min_keep > 1 ? static_cast<std::size_t>(min_keep) : 1u;
+    std::size_t keep = cand.size();
+    const std::size_t floor_k = std::min(min_k, keep);
+    if (top_k > 0)
+      keep = std::min(keep, std::max(static_cast<std::size_t>(top_k), floor_k));
+    order(top_k > 0 ? keep : 1);
+    const double mx = static_cast<double>(cand[0].score);
+    const double inv_t = 1.0 / static_cast<double>(temperature);
+    if (top_p < 1.0f && keep > 1) {
+      double sum = 0.0;
+      for (std::size_t i = 0; i < keep; ++i)
+        sum += std::exp((static_cast<double>(cand[i].score) - mx) * inv_t);
+      if (!(sum > 0.0) || !std::isfinite(sum))
+        return std::nullopt;
+      const double target = static_cast<double>(top_p) * sum;
+      double cum = 0.0;
+      std::size_t tp_keep = 0;
+      while (tp_keep < keep) {
+        order(tp_keep + 1);
+        cum +=
+            std::exp((static_cast<double>(cand[tp_keep].score) - mx) * inv_t);
+        ++tp_keep;
+        if (tp_keep >= floor_k && cum >= target)
+          break;
+      }
+      keep = tp_keep;
+    }
+    if (min_p > 0.0f && keep > 1) {
+      const double thr = static_cast<double>(temperature) *
+                         std::log(static_cast<double>(min_p));
+      std::size_t mp_keep = 0;
+      while (mp_keep < keep) {
+        order(mp_keep + 1);
+        if (static_cast<double>(cand[mp_keep].score) - mx < thr)
+          break;
+        ++mp_keep;
+      }
+      keep = std::max(mp_keep, std::min(min_k, keep));
+    }
+    order(keep);
+    std::optional<std::int32_t> best;
+    float best_score = 0.0f;
+    for (std::size_t i = 0; i < keep; ++i) {
+      const float sc =
+          cand[i].score +
+          temperature * Hy4Gumbel(seed, static_cast<std::uint32_t>(cand[i].id));
+      if (std::isfinite(sc) && (!best || sc > best_score ||
+                                (sc == best_score && cand[i].id < *best))) {
+        best = cand[i].id;
+        best_score = sc;
+      }
+    }
+    return best;
+  }
+
   // Device-side sampling without downloading logits: handles deferred draws,
   // forced tokens, unmodified/grammar-compatible argmax, cached-mask greedy
-  // and plain or grammar-constrained softmax draws. Returns false when host
-  // logits are required (logprobs, filters, penalties, uncached grammar state
-  // or degenerate softmax).
-  static bool TryDeviceSample(const Session& session,
+  // and plain or filtered (top_k, top_p, min_p) Gumbel-max draws. Returns false
+  // when host logits are required (penalties, uncached grammar state or
+  // degenerate softmax). Logprobs don't change the draw: callers read them from
+  // the host logits afterwards.
+  static bool TryDeviceSample(Session& session,
                               std::optional<std::uint32_t> row,
                               sampling::SamplerState& sampler,
                               std::int32_t* out_token) {
     const auto& cfg = sampler.config();
-    if (cfg.logprobs)
-      return false;
     switch (TakeQueuedDraw(sampler, out_token)) {
       case QueuedDraw::kToken:
         return true;
@@ -1285,18 +1442,16 @@ private:
                  : session.DeviceSampleLast(mask->words.data(), nwords, 0.0f,
                                             0.0, out_token);
     }
-    const bool plain = cfg.temperature > 0.0f && cfg.top_k == 0 &&
-                       cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
-                       !cfg.penalties_enabled();
-    const bool screened_top_k = cfg.temperature > 0.0f && cfg.top_k > 0 &&
-                                cfg.top_k <= 256 && cfg.min_keep <= 256 &&
-                                !cfg.penalties_enabled();
-    const bool screened_min_p = cfg.temperature > 0.0f && cfg.top_k == 0 &&
-                                cfg.min_p > 0.0f && cfg.min_p < 1.0f &&
-                                cfg.top_p >= 1.0f && cfg.min_keep <= 1 &&
-                                !cfg.penalties_enabled();
-    if (!plain && !screened_top_k && !screened_min_p)
+    if (!DrawsWithGumbel(sampler))
       return false;
+    const bool plain = cfg.top_k == 0 && cfg.top_p == 1.0f && cfg.min_p <= 0.0f;
+    const bool dev_top_k =
+        cfg.top_k > 0 && cfg.top_k <= 256 && cfg.min_keep <= 256;
+    const bool dev_min_p = cfg.top_k == 0 && cfg.min_p > 0.0f &&
+                           cfg.min_p < 1.0f && cfg.top_p >= 1.0f &&
+                           cfg.min_keep <= 1;
+    const bool dev_top_p = cfg.top_k == 0 && cfg.top_p > 0.0f &&
+                           cfg.top_p < 1.0f && cfg.min_keep <= 256;
     std::shared_ptr<const sampling::TokenBitmask> mask;
     if (sampler.NeedsConstraintMask()) {
       mask = sampler.CachedConstraintBitmask();
@@ -1307,15 +1462,29 @@ private:
     const std::uint32_t* words = mask ? mask->words.data() : nullptr;
     const std::uint32_t nwords =
         mask ? static_cast<std::uint32_t>(mask->words.size()) : 0;
+    const bool try_dev = plain || dev_top_k || dev_min_p || dev_top_p;
     const bool ok =
-        row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
-                                   out_token, cfg.top_k, cfg.top_p, cfg.min_p,
-                                   cfg.min_keep)
-            : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
-                                       out_token, cfg.top_k, cfg.top_p,
-                                       cfg.min_p, cfg.min_keep);
+        try_dev &&
+        (row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
+                                    out_token, cfg.top_k, cfg.top_p, cfg.min_p,
+                                    cfg.min_keep)
+             : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
+                                        out_token, cfg.top_k, cfg.top_p,
+                                        cfg.min_p, cfg.min_keep));
     if (ok)
       return true;
+    // Device rows unavailable or filter fallback: draw with the exact same
+    // Gumbel-max rule on the host copy so replies stay seed-identical and match
+    // the drafter's shared noise.
+    const std::span<const float> logits =
+        row ? session.PassLogits(*row)
+            : std::span<const float>(session.LastLogits());
+    if (const auto drawn = GumbelFilteredDraw(
+            logits, words, cfg.temperature, cfg.top_k, cfg.top_p, cfg.min_p,
+            cfg.min_keep, std::bit_cast<std::uint64_t>(u))) {
+      *out_token = *drawn;
+      return true;
+    }
     sampler.RestoreDrawState(saved);
     return false;
   }
@@ -1323,14 +1492,17 @@ private:
   TextDecodeSelection Select(Hy4TextRunnerState& hy4, sampling::SamplerState& sampler) const {
     std::int32_t token = 0;
     std::optional<sampling::TokenLogprobs> logprobs;
-    if (!TryDeviceSample(hy4.session(), std::nullopt, sampler, &token)) {
+    const auto logprob_count = sampler.config().logprobs;
+    const bool drawn =
+        TryDeviceSample(hy4.session(), std::nullopt, sampler, &token);
+    if (!drawn || logprob_count) {
       const auto& logits = hy4.session().LastLogits();
       if (logits.size() != model_->config().n_vocab)
         throw std::runtime_error("Hy4 token selection has no logits");
-      token = static_cast<std::int32_t>(sampler.Sample(logits));
-      logprobs =
-          sampling::CollectLogprobs(logits, static_cast<TextRunnerToken>(token),
-                                    sampler.config().logprobs);
+      if (!drawn)
+        token = static_cast<std::int32_t>(sampler.Sample(logits));
+      logprobs = sampling::CollectLogprobs(
+          logits, static_cast<TextRunnerToken>(token), logprob_count);
     }
     const bool stop = hy4.stop_at_eos() && IsStopToken(token);
     return {.stop = stop,
@@ -1345,21 +1517,10 @@ private:
   // Earlier turns' images, prepared once (image_cache.hpp).
   mutable ImageCache image_cache_;
   std::uint32_t draft_tokens_{0};
-  // Draft while the confidence head's chance that every draft so far is
-  // accepted stays at least this (HY4_DFLY_MIN_ACCEPT overrides).
-  float min_accept_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT"), nullptr)
-          : kDefaultMinAccept};
-  float min_accept_first_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST"), nullptr)
-          : (std::getenv("HY4_DFLY_MIN_ACCEPT") ? min_accept_
-                                                : kDefaultMinAcceptFirst)};
   bool dfly_adaptive_{
       std::getenv("HY4_DFLY_ADAPTIVE")
           ? std::strtol(std::getenv("HY4_DFLY_ADAPTIVE"), nullptr, 10) != 0
-          : true};
+          : drafter_ && !drafter_->HasConfidenceHead()};
   std::size_t dfly_max_concurrency_{
       std::getenv("HY4_DFLY_MAX_CONCURRENCY")
           ? static_cast<std::size_t>(std::max<long>(
@@ -1421,19 +1582,26 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     set_error("HTTP session count must be at least one");
     return nullptr;
   }
-  const bool is_exl3 = exl3::IsHy4FlashExl3Pack(options.model_path);
+  std::error_code htq_ec;
+  const bool is_halotq = std::filesystem::is_directory(options.model_path, htq_ec) &&
+                         std::filesystem::exists(
+                             std::filesystem::path(options.model_path) / "halotq.json",
+                             htq_ec);
+  const bool is_exl3 = !is_halotq && exl3::IsHy4FlashExl3Pack(options.model_path);
+  const bool is_dir_pack = is_halotq || is_exl3;
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   std::string load_error;
   std::unique_ptr<Tokenizer> tokenizer;
   std::uint32_t max_context = options.max_context;
-  if (is_exl3) {
+  if (is_dir_pack) {
     tokenizer = Tokenizer::LoadFromDirectory(options.model_path, &load_error);
     if (!tokenizer) {
-      set_error("Hy4 EXL3 tokenizer: " + load_error);
+      set_error("Hy4 pack tokenizer: " + load_error);
       return nullptr;
     }
     if (max_context == 0) {
-      const std::uint64_t native = exl3::PackContextLength(options.model_path);
+      const std::uint64_t native =
+          is_exl3 ? exl3::PackContextLength(options.model_path) : 0;
       max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
           native ? native : kDefaultContext, kDefaultContext));
     }
@@ -1492,8 +1660,8 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     std::error_code ec;
     std::vector<std::filesystem::path> found;
     const auto directory =
-        is_exl3 ? std::filesystem::path(options.model_path)
-                : std::filesystem::path(options.model_path).parent_path();
+        is_dir_pack ? std::filesystem::path(options.model_path)
+                    : std::filesystem::path(options.model_path).parent_path();
     for (const auto& entry : std::filesystem::directory_iterator(
              directory.empty() ? "." : directory, ec)) {
       const auto name = entry.path().filename().string();
@@ -1522,20 +1690,27 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     server::Logger::Info(
         "loader",
         "event=hy4_vision_loaded resident_bytes=" +
-            std::to_string(vision->ResidentBytes()) +
-            " hipblaslt_gemm_shapes=" + std::to_string(vision->LtGemmShapes()) +
-            "/" + std::to_string(VisionEncoder::kGemmShapes));
+            std::to_string(vision->ResidentBytes()));
   }
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
-      model_fingerprint =
-          is_exl3 ? model->Exl3Identity() : core::GgufIdentityHex(*reader);
+      if (is_halotq) {
+        model_fingerprint = model->HaloTqIdentity();
+        if (model_fingerprint.empty()) {
+          set_error("Hy4 HaloTQ load failed: missing validated content identity");
+          return nullptr;
+        }
+      } else {
+        model_fingerprint = is_exl3 ? model->Exl3Identity()
+                                    : core::GgufIdentityHex(*reader);
+      }
     }
     const std::string name(
-        is_exl3 ? std::string("Hy4 Flash EXL3")
-                : std::string(reader->GetMetadataString("general.name")
-                                  .value_or("Hy4 Flash")));
+        is_halotq ? std::string("Hy4 Flash HaloTQ")
+                  : (is_exl3 ? std::string("Hy4 Flash EXL3")
+                             : std::string(reader->GetMetadataString("general.name")
+                                               .value_or("Hy4 Flash"))));
     server::Logger::Info("loader", "event=hy4_loaded resident_bytes=" + std::to_string(model->ResidentBytes()) +
                                        " context=" + std::to_string(max_context));
     return std::make_shared<Hy4TextRunner>(

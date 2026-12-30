@@ -308,7 +308,8 @@ These are judgment calls made without the maintainer; revisit any of them.
     caught.
 18. **The confidence head sets the draft length.** `sigmoid(head(h'))` was
     trained to predict each slot's accept rate; the drafter stops once the
-    product over its slots falls under 0.45 (`HY4_DFLY_MIN_ACCEPT` overrides),
+    product over its slots falls under 0.60, or from three sessions on 0.75 for
+    the first slot and 0.85 after it (E122; `HY4_DFLY_MIN_ACCEPT` overrides),
     capped by `--dfly-draft-tokens` (default 7). On prose this avoids the long
     blocks that made fixed lengths slower than plain decoding.
 19. **Vision follows Transformers' HY V4 VL, with M-RoPE.** There is no
@@ -623,10 +624,8 @@ point, and so their prompts, differ. See "Prefill batch invariance" below.
   token); binary16 operands on the matrix cores, as in prefill, would cut
   that but change decode's numerics.
 
-- **Vision tower projections.** hipBLAS picks a non-WMMA kernel
-  (`MT64x32x8`, about 5.6 TFLOPS) for the binary16 projections: 2.4 s of a
-  4.8 s encode at 2048². A WMMA GEMM could halve the encode; the text prefill
-  of the same image (about 20 s for 4,193 tokens) is the larger cost.
+- **Vision tower projections** (done, E61 and E126). Every projection and the
+  attention run on the matrix cores.
 
 - **Served prefill** (E45-E47). Measure prefill through `gufo serve` with
   new prompts and the page cache dropped: the probe repeats prompts, so its

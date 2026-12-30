@@ -103,6 +103,34 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
 | E96 | `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs | rejected |
 | E97 | Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) | rejected |
+| E98 | Split-K GEMV `S=1` zero-sync fast path and reduced slice counts | rejected |
+| E99 | Task-major `GemvQ8_0Rows` with scalar activation loads and prefetch | retained |
+| E100 | LDS-staged cooperative KV loads in `MlaDecode` and `DflyAttnDecode` | rejected |
+| E101 | Batched DFly2.1 LM head prefix across block slots | retained |
+| E102 | Quantize DFly2.1 `linear_gate` and `o_proj` to `Q4_K` | retained |
+| E103 | `ScreenKernel` `kWaveRows = 8 -> 4` VGPR reduction | rejected |
+| E104 | Line-number-stripped prompt lookup for numbered tool outputs | retained |
+| E105 | HaloTQ runtime and loader | retained |
+| E106 | HaloTQ reductions and the `down` path in one-token decoding | retained |
+| E107 | Verify passes decode each expert once | retained |
+| E108 | Dense HaloTQ passes with few rows | retained |
+| E109 | 16-byte aligned LDS in the HaloTQ WMMA kernels | retained |
+| E110 | Reading weights ahead in HaloTQ verify passes | rejected |
+| E111 | EXL3 grouped and 16-row dense products | retained |
+| E112 | Occupancy of the EXL3 expert prefill | retained |
+| E113 | Split K for narrow EXL3 dense products | retained |
+| E114 | Other EXL3 prefill variants | rejected |
+| E115 | The screened LM head kept too many `top_k` candidates | retained |
+| E116 | HaloTQ prefill, second pass | retained |
+| E117 | Hyper-connection kernels in prefill | retained |
+| E118 | A router without barriers for prompts | retained |
+| E119 | Shared prefill kernels that did not improve | rejected |
+| E120 | HaloTQ verify passes identical to one-token decoding | retained |
+| E121 | HaloTQ without a GGUF of the model | retained |
+| E122 | Drafting with the target's noise, stricter stopping | retained |
+| E123 | The same noise for EXL3 draws | retained |
+| E124 | Read-ahead with one load per cache line | retained |
+| E125 | Read-ahead in passes of up to eight tokens | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2225,3 +2253,488 @@ prompts bit-identical):
 - `tool_three_events` (non-numbered): 55.13 -> 55.13 tok/s (**0.00%**)
 - `prose_code` (non-numbered): 30.53 -> 30.53 tok/s (**0.00%**)
 Retained.
+
+## E105: HaloTQ runtime and loader (2026-12-25 to 12-26)
+
+HaloTQ is a computed-trellis weight format made for `gfx1151`: weights are decoded to int8 with 24-bit multiplies and
+no tables, and stored in the order the kernels read them. This adds its decode, verify and prefill kernels, a loader that
+uploads the `.htq` shards without repacking, and probing and serving of a HaloTQ directory (`2c2d4f2`, `82cce93`).
+
+Warm `pp2048` and one-token decode with full logits while the kernels were tuned (`a3840eb`), first HaloTQ checkpoint of
+Hy4.1 Flash, 4.0 bpw experts and 5.0 bpw attention:
+
+| step | `pp2048` | decode |
+| --- | ---: | ---: |
+| first version, `128×64` WMMA tiles | 606 tok/s | 22.5 tok/s |
+| fused gate, up and SwiGLU; `128×256` dense tiles; pinned `O_DIRECT` upload | about 865 | 19.6 |
+| two blocks per WGP (256 → 151-159 VGPRs) | 899 | 22.6 |
+| weights read one step ahead, eight-way split of the attention output | 926 | 22.8 |
+
+On one PCIe 3 drive the checkpoint loaded in 24.9 s, EXL3 4 bpw in 44.3 s.
+
+Hardening (`b0e35c5`, `27eec06`): the manifest is validated before any device memory is allocated (types, sizes, bounds and
+overlaps; five malformed manifests are rejected in tests), the disk prompt cache is keyed on the manifest, the shards'
+hashes and content samples, invalid expert ids give zeros instead of reading out of bounds, and a router row
+of NaN no longer selects expert -1. Retained.
+
+## E106: HaloTQ reductions and the `down` path in one-token decoding (2026-12-26)
+
+E106 to E110 were measured with alternating builds on working sets of 450 MiB (experts) and 250 MiB (dense), so the
+32 MiB cache is cold. The harness is `halotq_prod_bench.cpp`; it is not in this repository. All kept kernels are free of
+scratch spills. E120 later changed the reductions of these kernels, so their exact times may differ now.
+
+Lane sums use DPP butterflies instead of `ds_bpermute`, scales are loaded and stored together, and the 4-bit `down`
+projection takes the fast unpacking path that gate and up already had (`de19840`).
+
+| one token | before | after |
+| --- | ---: | ---: |
+| experts, per layer | 288.1 µs | 278.5 µs |
+| dense `16384×3072` | 150.4 µs | 147.4 µs |
+| dense `3072×16384` | 152.0 µs | 150.2 µs |
+
+Retained.
+
+## E107: Verify passes decode each expert once (2026-12-26)
+
+Tokens of a verify pass often pick the same experts, and each pick decoded the weights again. Passes of 2 to 16
+tokens now group the picks by expert and multiply each group with WMMA inside one wave (`1980d6e`). Per layer:
+
+| pass | before | after |
+| --- | ---: | ---: |
+| 4 tokens, uniform / skewed experts | 939 / 727 µs | 877 / 643 µs |
+| 8 tokens, uniform / skewed experts | 1,804 / 1,238 µs | 1,417 / 764 µs |
+
+The 8-token skewed case saves 19 ms per pass over 41 layers. Retained.
+
+## E108: Dense HaloTQ passes with few rows (2026-12-26)
+
+The attention output (`3072×16384`) gave the 40 CUs only 12 workgroups. Verify passes split K four ways inside a workgroup
+and short prompts use `64×128` tiles (`b43fd43`): 4 to 16 rows 186 → 152 µs, 128 rows 692 → 526 µs. The other
+large projection is unchanged. Retained.
+
+## E109: 16-byte aligned LDS in the HaloTQ WMMA kernels (2026-12-26)
+
+A 33-word row pitch kept LDS accesses at 4-byte alignment, so 128-bit loads and stores were split. Rows of 32 words with an
+XOR swizzle keep them whole and free of bank conflicts (`d9ecb59`). Beyond E107 and E108: 8-token expert passes 764 → 747 µs
+(skewed) and 1,417 → 1,380 µs (uniform), attention output at 128 rows 526 → 507 µs, 256-token expert prefill -3.3 ms over 41
+layers. Retained.
+
+## E110: Reading weights ahead in HaloTQ verify passes (2026-12-27)
+
+The prefill kernels' one-step prefetch, added to the verify kernels, costs 10 VGPRs and moves the expert kernel past the
+128-VGPR occupancy step: 8-token expert passes 746 → 772 µs, attention output 151 → 157 µs. Rejected.
+
+## E111: EXL3 grouped and 16-row dense products (2026-12-26)
+
+E111 to E114 are on `Xylolabs/Hy4.1-flash-EXL3-4.0bpw`, measured as in E106 with `exl3_prod_bench.cpp`.
+
+The grouped kernel took its jobs by value and chose the trellis width at run time, which spilled 736 bytes per thread.
+Dense pairs of one width now have their own kernel. Passes of 9 to 16 rows skipped the 16-row kernel and ran the 64-row
+one, which spilled 528 bytes (`9502da5`).
+
+| product | before | after |
+| --- | ---: | ---: |
+| shared experts, 4 to 8 rows | 115-119 µs | 37-43 µs |
+| query and key-value down-projections, 4 to 8 rows | 102-108 µs | 32-38 µs |
+| attention output, 16 rows | 1,144 µs | 323 µs |
+| attention query, 16 rows | 1,214 µs | 312 µs |
+
+Four greedy prompts through `gufo serve` with DFly2.1, before and after E111 to E113, one run each: rounds took 5.0 to
+8.6% less time (77.4 → 73.5, 83.9 → 76.9, 84.8 → 77.5 and 100.5 → 94.4 ms). Retained.
+
+## E112: Occupancy of the EXL3 expert prefill (2026-12-26)
+
+One accumulator block instead of two takes the routed products from 235-238 to 135-154 VGPRs (`0d916dd`). Up to 256 tokens,
+64-row tiles with `nounroll` and a launch bound take them to 101-124, three blocks per CU (`ed84dcf`). Per layer: 64
+tokens 3,004 → 2,749 µs, 256 tokens 3,559 → 3,392 µs.
+
+Used at every length, the 64-row tiles made a 2,900-token prompt 5.3% slower (794 → 752 tok/s): in 512-token passes about
+half the experts span two tiles and are decoded twice. Limited to 256 tokens (`bc2e0c7`), the same prompt runs at 815. Retained.
+
+## E113: Split K for narrow EXL3 dense products (2026-12-26)
+
+The attention output has 24 blocks for 20 WGPs, so a second wave of four blocks left the rest idle. Products with few
+blocks now split K, with a fixed reduction order, and unfused kernels use a workgroup-local barrier (`a9fbe52`, `bc2e0c7`):
+
+| attention output | 48 rows | 64 | 128 | 256 |
+| --- | ---: | ---: | ---: | ---: |
+| before | 444 µs | 459 µs | 613 µs | 890 µs |
+| after | 206 µs | 233 µs | 385 µs | 767 µs |
+
+With E111 and E112, uncached prompts of about 50, 70 and 2,900 tokens prefill 20%, 18% and 2.6% faster (157 → 188, 197 → 233,
+794 → 815 tok/s; one run each). Retained.
+
+**Correction (2026-12-30).** The number of slices depended on the rows of the pass, so a prompt's logits depended on how it was cut
+into passes: at a split at token 255, 5 of 257 top tokens changed (`--chunkcheck`). The release benchmark found it, as two users'
+greedy replies differed from the same requests alone. The number now depends on the shape only, which every pass length pays for:
+
+| `gufo bench`, tok/s | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| slices by rows (inexact) | 296 | 611 | 778 | 912 |
+| no slices | 277 | 597 | 776 | 900 |
+| attention output in two (retained) | 284 | 607 | 770 | 896 |
+| attention output in four | 287 | 602 | 765 | 892 |
+| every narrow projection in four or two | 296 | 607 | 756 | 863 |
+
+`hy4flash.exl3_ops` now compares prefixes of a dense GEMM bit for bit; it fails on the kernels before this correction.
+
+## E114: Other EXL3 prefill variants (2026-12-26)
+
+- One or two wide loads per lane, spread with `ds_bpermute`: experts at 64 tokens 2,935 → 3,439 µs, attention output at 128
+  rows 613 → 843 µs. The spreading competes with the LDS reads.
+- 64-row tiles with the inner loop unrolled: 207 to 256 VGPRs, spills, 1.5 to 2 times slower.
+- The workgroup-local barrier in the fused 16-wave kernel: 1,001 → 1,024 µs.
+- An assembly barrier with `s_waitcnt`: attention query at 128 rows 376 → 410 µs, as it blocks instruction scheduling.
+
+Rejected.
+
+## E115: The screened LM head kept too many `top_k` candidates (2026-12-27)
+
+With `top_k` or `min_p`, the screened head (E88) kept every row whose upper bound passed the threshold, even when its
+exact score did not. That overflowed the 4,096 candidates on 94% of the sampled tokens in `gufo bench` and 70% of DFly2.1
+rounds at `top_k` 40, and each overflow read the whole 742 MB head. Rows under the threshold are now dropped after scoring
+(`970eed4`), which leaves the result exact.
+
+HaloTQ, temperature 0.7, `top_k` 40, `top_p` 0.9: 24.39 → 25.75 tok/s without a drafter (+5.6%). With DFly2.1 one prompt
+went from 28.6 to 31.1 tok/s, and its rounds from 71.5 to 70.2 ms. It applies to every model with a BF16 head. Retained.
+
+## E116: HaloTQ prefill, second pass (2026-12-27)
+
+`gufo bench`, each step on top of the one before:
+
+| step | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| base | 345.8 | 711.6 | 832.8 | 973.4 |
+| `64×128` tiles below 64 blocks: no second wave of 8 blocks on 40 CUs (`939e564`) | – | – | 862.6 | – |
+| expert intermediates in bucket order (`7a4bd76`) | 346.8 | 714.6 | 863.8 | 978.5 |
+| workgroup-local barrier (`dcd1af7`) | 347.1 | 715.6 | 864.5 | 979.9 |
+| exponent bias instead of an integer conversion (`983cbcc`) | 347.5 | 717.0 | 866.4 | 982.2 |
+
+The first step was recorded at `pp512` only, with no regression noted elsewhere. It is the clear gain; each of the last three is under 0.3%. The bias is exact here: sums stay below 2^21. Retained.
+
+## E117: Hyper-connection kernels in prefill (2026-12-27)
+
+`HcMixTokens` takes four tokens per block instead of eight and batches its loads (98 → 74 VGPRs, `5cba0ad`);
+`HcApplyNormFast` loops over streams outside columns (150 → 184 GB/s, `7e75e63`). Results are bit-identical, for every weight format. HaloTQ
+`pp2048`: 982.2 → 988.7 → 997.2 tok/s. Retained.
+
+## E118: A router without barriers for prompts (2026-12-27)
+
+`Route` ran 81 barriers per token to pick 16 of 512 experts. From 128 tokens on, one wave per token now keeps the
+candidates in registers (`3603f96`): 50.6 → 19.6 µs at 512 tokens, 173.3 → 58.5 µs at 2,048. Smaller passes keep the old kernel.
+The picks are identical, ties and NaN included; `--chunkcheck 399` shows no difference. `pp2048` stays within noise
+(997.2 → 997.9 tok/s). Retained.
+
+## E119: Shared prefill kernels that did not improve (2026-12-27)
+
+- Gated `Q8_0` attention values on the register-weight kernel (E95): `pp512` 866 → 861, `pp2048` 982 → 983 tok/s. It is limited
+  by memory, and the old kernel's wider stores win.
+- `MlaPrefill64<32>` for the 32-head layers, with masked keys at the boundary: identical results, 0.53 ms slower per layer.
+- Streaming the queries in `MlaPrefill64<64>`: 6.6% faster alone, but `pp512` 871 → 848 and `pp2048` 989 → 982 tok/s, as
+  the queries don't fit in the 32 MiB cache and are read again for every key tile.
+- One fused pass for post-mix, mix and norm: 454 µs → 521 to 1,199 µs.
+- Two rewrites of `Rope`: 1,211 µs → 1,297 to 2,903 µs.
+
+Rejected.
+
+## E120: HaloTQ verify passes identical to one-token decoding (2026-12-28)
+
+One-token kernels summed float parts per lane, verify kernels an exact integer per 128 columns. The 7e-8 difference
+at layer 0 grew through expert selection to 10.4 on one logit, so a greedy reply could change with the drafter on. Both
+now reduce each group in integers and add the groups in the same order (`2ea5161`). `--passcheck` reports no difference at 2, 4,
+5 and 8 tokens, and greedy replies match with and without DFly2.1; the checks are in [QUALITY.md](QUALITY.md). Retained.
+
+## E121: HaloTQ without a GGUF of the model (2026-12-28)
+
+A HaloTQ directory needed the `Q4_K_M` GGUF's 98 GiB first part, only for its settings. They now come from `config.json`,
+`tokenizer.json` and a 0.5 MB `engram_index.safetensors`; only the GGUF part with the Engram table is still needed
+(`9c69fc7`). Per-token KL is identical to the old loader's on 36,768 tokens, and so are four greedy replies, two of them with
+images. Retained.
+
+## E122: Drafting with the target's noise, stricter stopping (2026-12-29)
+
+A per-round trace of Hy4.1 with DFly2.1 at temperature 0.9 showed no idle time between rounds, about 6 ms per extra verify row,
+and a confidence head that is too sure of itself on prose: first drafts claimed 0.78 and were accepted 0.58 of the time. Changes:
+
+- **Shared noise.** `hy4_head_select` draws the largest logit + temperature x Gumbel noise, and the noise follows from the
+  request's seed. `hy4_add_gumbel` adds the same noise to the drafter's logits, so both tend to pick the same token.
+  Verification is unchanged. Only for plain sampling on a screened (BF16) head: `hy4_sample_row` (EXL3) draws differently.
+- **Stop limits** (first draft / later): 0.30 / 0.45 up to two sessions and 0.45 / 0.45 above, now 0.60 / 0.60 and 0.75 / 0.85.
+- **No cooldown** (E79) with a confidence head. `DFly2-B6` has none and keeps it.
+- **Fix:** when another session's pass had replaced a session's logits on the device, the host drew by inverse CDF instead of with
+  the noise: correct, but another token for the same seed. The host now makes the same draw. Requests with `top_k`, `top_p` or `min_p`
+  were not checked.
+
+| tok/s, before and after | HaloTQ 4.0 bpw | EXL3 4 bpw | `Q4_K_M` |
+| --- | --- | --- | --- |
+| agent session, decode | 51.1 → 54.1 | 49.7 → 50.5 | 44.7 → 46.9 |
+| prose, 1 user, decode | 33.4 → 35.4 | 33.2 → 34.1 | 28.0 → 30.1 |
+| prose, 2 users, prompts included | 42.9 → 46.7 | | |
+| prose, 4 users, prompts included | 56.8 → 63.1 | 52.5 → 57.7 | 48.6 → 53.5 |
+
+Every user writes a different text. HaloTQ prose has up to 256 tokens per reply, the others 160, so columns don't compare. One run
+each; paired 95% intervals for the agent session: +3.7 to +7.9%, +0.4 to +2.9% and +2.5 to +7.6%. At temperature 0 prose
+is level (38.1 → 38.4). `DFly2-B6` was not run.
+
+With the drawing fix on both sides, replies are the same, except three of 40 with four users on HaloTQ: that prompt was restored from a
+40-token checkpoint and its last 4 tokens read in a pass of their own, which rounds differently. Shared decode passes themselves
+are exact: no logit differs in eight mixes of up to 16 rows, nor over 60 rounds. Retained.
+
+## E123: The same noise for EXL3 draws (2026-12-29)
+
+`hy4_sample_row`, used when the LM head is not screened, summed an FP64 softmax and picked a point in it, so the drafter could not
+share the draw (E122). It now takes the largest logit + temperature x noise, as `hy4_head_select` does, in one pass over the row instead of
+three. The kernel test checks each draw against the host reference and the frequencies against softmax. Seeds give other replies than before.
+
+EXL3 4 bpw with DFly2.1 at temperature 0.9, the same build with the drafter's noise off and on, one run each:
+
+| tok/s | noise off | noise on | |
+| --- | --- | --- | --- |
+| prose, 1 user, decode | 34.1 | 35.9 | +5% |
+| prose, 4 users, prompts included | 58.9 | 60.0 | +2% |
+| agent session, decode | 52.2 | 53.4 | no measurable difference: +1.9% [-0.3, +3.7] |
+
+The prose replies are identical. In one of two agent runs 5 of 53 were not: the cache had dropped a checkpoint, so request 3 resumed from token 1,510
+instead of 1,627 and read its prompt in other pieces. The other run matched on all 53 and gives the interval. Verify passes are exact at
+4,139 tokens (`--passcheck 2`, `4`, `8`). Retained.
+
+## E124: Read-ahead with one load per cache line (2026-12-29)
+
+From Gufo #2556. The read-ahead of E86 loaded every byte, eight loads deep per thread, from three workgroups. It now loads one
+word per 64-byte line, one load at a time: the cache fills the whole line anyway. What is read ahead, and where, is unchanged.
+
+Variants alternated token by token in one `hy4_eval_probe` run on Hy4.1, 400-token prompt, 150 tokens each, median ms per token:
+
+| format | E86 | 3 workgroups | 4 | 5 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HaloTQ 4.0 bpw | 39.38 | 39.67 | **38.85** | 38.97 | 39.25 | 39.79 |
+| HaloTQ, second run | 39.40 | 39.68 | **38.87** | 38.98 | 39.25 | 39.82 |
+| EXL3 4.0 bpw | 41.68 | 41.08 | **41.07** | 41.44 | 41.81 | 42.33 |
+| `Q4_K_M` | 47.87 | 48.52 | 47.61 | **47.50** | 47.69 | 48.42 |
+
+Four workgroups take 1.3% less time on HaloTQ, 1.5% on EXL3 and 0.6% on `Q4_K_M`. This changes one-token passes only; E125 covers
+wider ones. Retained.
+
+## E125: Read-ahead in passes of up to eight tokens (2026-12-29)
+
+E86 read ahead in one-token passes only, as wider ones gained little with its kernel. With E124's they do gain. Verify passes
+over a fixed text on Hy4.1, variants in random order, 120 passes each on HaloTQ (second of two runs that agree) and 80 on the
+others. Mean ms per pass against no read-ahead, with twice the standard error:
+
+| tokens | HaloTQ 4.0 bpw | half the bytes | `Q4_K_M` | half | EXL3 4.0 bpw | half |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | -1.14 ± 0.02 | -1.37 ± 0.02 | -1.57 ± 0.03 | -1.11 ± 0.03 | -1.09 ± 0.05 | -0.91 ± 0.05 |
+| 2 | -1.25 ± 0.27 | -1.47 ± 0.28 | -1.63 ± 0.41 | -1.07 ± 0.42 | -0.89 ± 0.35 | -0.69 ± 0.36 |
+| 3 | -1.55 ± 0.32 | -1.25 ± 0.35 | -1.49 ± 0.58 | -1.13 ± 0.58 | -1.04 ± 0.55 | -0.53 ± 0.60 |
+| 4 | -1.54 ± 0.39 | -1.14 ± 0.41 | -1.94 ± 0.58 | -1.17 ± 0.51 | -0.83 ± 0.47 | -0.49 ± 0.49 |
+| 8 | -0.62 ± 0.49 | -0.50 ± 0.45 | -0.54 ± 0.64 | -0.49 ± 0.70 | not measured | |
+
+Each of the four places alone gains less than all together. The amounts of E86 stay for every format: half is better only on
+HaloTQ with one or two tokens. Passes of more than eight tokens were not measured and do not read ahead.
+
+HaloTQ with DFly2.1 through `gufo serve`, one user, greedy, 400 tokens, order old, new, new, old; "old" has neither E124 nor
+this change:
+
+| tok/s | old | new | |
+| --- | ---: | ---: | ---: |
+| prose | 28.22 | 28.85 | +2.2% |
+| code | 47.16 | 48.19 | +2.2% |
+| explanation | 39.24 | 40.11 | +2.2% |
+| Italian story | 26.39 | 26.85 | +1.8% |
+
+Replies are identical, and `--passcheck` 2, 4 and 8 are exact. Retained.
+
+## E126: Vision tower on Gufo's packed matrix-core kernels (2026-12-29)
+
+From Gufo #2588, whose Qwen encoder has this tower's exact shape (27 layers, 1,152 wide, 16 heads of 72, 4,304 feed-forward).
+It replaces hipBLASLt's GEMMs, their timing at load (E61) and the attention of E4 and E74:
+
+- Weights are packed once, at load on the GPU, as FP16 fragments in the order the matrix instructions read them.
+- Queries, keys and values are projected straight into the attention's layout, and attention writes the output projection's.
+- The feed-forward layers take about 2,048 rows at a time, so their activations stay in the last-level cache.
+- Pixels enter as exact integers. Positions are interpolated on the GPU.
+
+Hy4's own parts: no rotary embedding, torch's position interpolation, `erf` GELU, epsilon 1e-5, the RMSNorm merger with its 2x2
+convolution, and newline rows. Patches run in merged order, so the convolution's gather became a reordering of its weights.
+
+`hy4_vision_probe` on synthetic images, second encode of each process, order old, new, new, old, three times; medians:
+
+| image | patches | old | new | |
+| --- | ---: | ---: | ---: | ---: |
+| 128×96 | 48 | 7.4 ms | 5.8 ms | 1.3x |
+| 352×320 | 440 | 19.9 ms | 12.4 ms | 1.6x |
+| 640×480 | 1,200 | 58.9 ms | 30.4 ms | 1.9x |
+| 1024² | 4,096 | 258.7 ms | 138.7 ms | 1.9x |
+| 1920×1088 | 8,160 | 673.7 ms | 383.5 ms | 1.8x |
+| 2048² | 16,384 | 2,021 ms | 1,185 ms | 1.7x |
+
+Relative RMS against an FP64 transcription of the tower on the host, same pixels and weights:
+
+| image | old | new |
+| --- | ---: | ---: |
+| 128×96 | 7.3e-4 | 6.9e-4 |
+| 352×320 | 1.11e-3 | 7.0e-4 |
+| 640×480 | 7.6e-4 | 6.6e-4 |
+| 1024² | 7.6e-4 | 6.8e-4 |
+
+At 1920×1088 and 2048² only old and new were compared: 1.1e-3 apart, minimum cosine 0.99998. The largest activation on the four
+images was 180, far below FP16's 65,504; stored values saturate there all the same.
+
+Through `gufo serve` with HaloTQ and DFly2.1, one request per build: a screenshot of 4,174 prompt tokens starts its reply after
+6.30 s instead of 7.05 s, one of 1,932 after 2.49 s instead of 2.74 s. Both builds transcribe the small one correctly; the
+greedy replies differ in a few words, as the image rows differ. The tower's weights take 975 MB instead of 896 MB, 75 MB of it
+the learned positions, which were in host memory before.
+
+Not taken from Gufo: encoding several small images together and splitting the work into submissions of 0.1 s, which there also
+lets a request be cancelled. The largest image fits one pass of each kernel. Retained.
+
+## E127: HaloTQ decode and verify fusion, 2-tile chaining and tail-wave fix (2026-12-29)
+
+Tracing HaloTQ 4.0 bpw against EXL3 4.0 bpw on Hy4.1 found three kernel bottlenecks in decode and speculative verify:
+
+- **256-block tail wave in dense verify.** `HaloTqVerifyWmma16Kernel<1, 5>` used 120 VGPRs (6 blocks/CU = 240 blocks/wave on
+  40 CUs), spilling 16 of 256 blocks on `N=16384` into a second wave. Switching dense verify to 128-col/block 2-tile kernels
+  with register-chained `prev_w` removes the tail wave (`HaloTqDenseGemv2Row2Tile1D5Kernel` streaming-butterfly `SuDot4` at
+  `n=2`, `HaloTqVerifyWmma16TwoTileKernel` with exponent bias at `n=3..16`), and `HaloTqVerifyWmma16SplitKKernel` also adopts
+  the exponent bias.
+- **Fused `attn_gate -> WHT128 -> wo`.** `HaloTqDense` now accepts an optional `quant_out` scratch when `gate_y` is set
+  (`n <= 16`), computing `gate_y * sigmoid(out)` -> WHT128 -> `a8g128` straight into `s.gate` without writing back `s.attv`,
+  removing 42 `Wht128QuantA8` launches per pass.
+- **Fused MoE `gate+up+SwiGLU+WHT128` and O(1) LDS expert grouping.** Routed decode and verify (`n=1..16`) now fuse
+  `gate`, `up`, SwiGLU and WHT128 into one 256-thread 2-tile kernel (`SuDot4` at `n=1` and `n=2` B2_8, 2-tile WMMA at
+  `n=3..16`) writing quantized intermediates into `ffn_a` for a 2-tile `down` kernel, removing 41 `SwigluWht128QuantA8`
+  launches and `ffn_a`/`ffn_b` round-trips. `GroupVerifySlotsKernel` buckets `E <= 512` in LDS and zeroes invalid slots
+  directly, removing 41 `ZeroInvalidVerifySlotsKernel` launches.
+
+Rejected in microbenchmarks: `SuDot4` for `n >= 3` dense/MoE or Split-K `wo`, forcing 12 waves/EU on the 2-tile WMMA kernels
+(spilled 52-112 bytes), and 512-thread 1-tile fused MoE.
+
+`hy4_eval_probe` (`--screen-gen 64 --ctx 4096`) one-token decode: 25.65 → 25.86 tok/s (38.98 → 38.67 ms/tok; EXL3 24.29).
+Through `gufo serve` with DFly2.1 (`--context 8192`, 256 tokens per 1u prompt, 4x200 for 4u), one run each:
+
+| benchmark | before | after | EXL3 4.0 bpw |
+| --- | ---: | ---: | ---: |
+| 1u greedy prose / code / explain | 29.22 / 46.42 / 36.69 | 29.75 / 47.22 / 37.34 | 28.26 / 38.94 / 40.94 |
+| 1u t=0.9 prose / code / explain | 29.28 / 44.83 / 38.62 | 29.74 / 45.57 / 39.24 | 28.43 / 39.39 / 38.72 |
+| 4u t=0.9 prose (agg tok/s) | 56.50 | 57.60 | 53.33 |
+| `verify_ms` at 704 rounds (1u, identical picks) | 54.05 ms | 52.62 ms (-1.43 ms) | 54.06 ms |
+
+Main-stream `rocprofv3` forward-pass wall medians (ms/pass, 124 fewer dispatches per verify pass):
+
+| `n` | before | after | EXL3 4.0 bpw |
+| ---: | ---: | ---: | ---: |
+| 1 | 39.02 | 38.65 | 41.13 |
+| 2 | 47.66 | 46.09 | 48.61 |
+| 3 | 53.76 | 53.31 | 55.60 |
+| 4 | 59.59 | 58.76 | 62.65 |
+| 8 | 77.75 | 76.25 | 81.15 |
+
+`hy4_eval_probe --passcheck` 2, 4 and 8 report 0.0000 max logit difference across all 42 layers; all 11 `hy4flash.*` ctests
+pass. Retained.
+
+## E128: Certified screened `top_p`, GPU filtered sampling and shared drafter noise (2026-12-29)
+
+Tracing sampling across greedy, plain temperature and filtered (`top_k`, `top_p`, `min_p`) requests on Hy4.1 found four gaps:
+`top_p` without `top_k` fell back to the full 742 MB BF16 head (+3.1 ms/tok), `FilterFinishKernel` always bitonic-sorted
+4,096 shards (105 µs) while `ExactLogit` left half of each block's waves idle, unscreened heads (EXL3) had no GPU filtered
+sampler, and `DrawsWithGumbel` disabled DFly2.1 shared noise whenever any filter was active.
+
+Changes:
+
+- **2-row-parallel `ExactLogitHalf` and adaptive sort.** `RescoreKernel`, `FilterNominateKernel` and `FilterRescoreKernel`
+  score two rows in parallel across each block's eight waves (four waves per row, bit-identical to `hy4_gemv_float`).
+  `FilterFinishKernel` dispatches `BitonicSort` on 64, 256, 1,024 or 4,096 elements (105 → 18.4 µs).
+- **Exact certified screened `top_p` (and `min_p + top_p`).** When `top_k == 0` and `top_p < 1`, `FilterRescoreKernel`
+  accumulates exact weights of rescored rows below the threshold and a sound FP32 `__expf` upper bound on unscored rows
+  (skipping `d < -20`), and `FilterFinishKernel` certifies `min(k_min, mp_cap) == min(k_max, mp_cap)` before drawing,
+  falling back to the host copy only when a boundary straddles.
+- **Unscreened GPU filtered sampling.** Parallelized `SampleFinishKernel` across 128 threads and added
+  `hy4_sample_row_filtered` (`top_k`, `top_p`, `min_p` + Gumbel-max) for EXL3.
+- **Shared Gumbel-max noise for filtered draws.** `FilterFinishKernel`, `hy4_sample_row_filtered` and host fallback
+  `GumbelFilteredDraw` draw `argmax (logit + T * Hy4Gumbel(seed, id))` over the exact filtered set, enabling DFly2.1
+  shared noise for all `temperature > 0` requests without penalties. Seeds give other replies than before.
+
+Through `gufo serve` on HaloTQ 4.0 bpw (160 tokens, seed 123, one run each):
+
+| sampling config | AR before | AR after | DFly2.1 before | DFly2.1 after |
+| --- | ---: | ---: | ---: | ---: |
+| greedy (`t=0`) | 26.02 | 25.98 | 29.79 | 29.79 |
+| plain (`t=0.9`) | 26.03 | 26.03 | 30.82 | 30.82 |
+| `top_k=40, top_p=0.9` (`t=0.7`) | 25.67 | 25.72 | 28.19 | 29.53 (+4.8%) |
+| `top_p=0.9` only (`t=0.7`) | 24.07 | 25.31 (+5.2%) | 27.10 | 28.99 (+7.0%) |
+| `min_p=0.05` only (`t=0.7`) | 26.03 | 26.08 | 27.83 | 30.02 (+7.9%) |
+| `min_p=0.05 + top_p=0.9` (`t=0.7`) | 24.09 | 25.71 (+6.7%) | 27.03 | 29.58 (+9.4%) |
+
+On EXL3 4.0 bpw after the change, AR decode runs at 24.46-24.51 tok/s across all four filtered configs (level with greedy
+24.40 and plain 24.49) and 26.66-26.93 tok/s with DFly2.1. All 11 `hy4flash.*` ctests pass, including exact host-reference
+checks for screened `top_p`, `min_p + top_p` and `hy4_sample_row_filtered`. Retained.
+
+**Follow-up (2026-12-29).** The table above is at `t=0.7`; at `t=1` more draws go to the host. `GumbelFilteredDraw` sorted the
+whole vocabulary there (7.2 ms), which made large `top_k` slower than before E128. It now orders only the rows the filters reach
+(0.7 ms at `top_k=300`), with the same draw in 8,100 randomized cases. HaloTQ without a drafter, 120 tokens, one run each in tok/s
+(the last column also has E129, whose prefill rounding changes the replies):
+
+| `t=1` | before E128 | E128 | follow-up |
+| --- | ---: | ---: | ---: |
+| plain | 26.2 | 26.1 | 26.1 |
+| `top_p=0.9` | 24.2 | 24.9 | 25.7 |
+| `top_p=0.95` | 24.2 | 24.7 | 25.7 |
+| `top_p=0.99` | 24.2 | 24.2 | 25.5 |
+| `top_k=256` | 22.9 | 20.4 | 22.7 |
+| `top_k=300` | 24.2 | 20.7 | 23.9 |
+
+`top_k=1` no longer gives the drafter noise, as the target's pick is not random: 50 draft rounds instead of 55 for 200 tokens of
+code, 121 instead of 118 for prose, as with greedy.
+
+Requests with `logprobs` drew with Gufo's host sampler, so a sampled request with a fixed seed got another reply when `logprobs`
+was on, which Gufo's `logprobs` suite rejects. They now draw as without `logprobs` and read the probabilities from the host
+logits afterwards; the suite passes. Penalties still draw on the host.
+
+## E129: HaloTQ prefill above 1,000 tok/s (2026-12-29)
+
+A trace of `pp2048` on Hy4.1 HaloTQ showed the dense projections decoding each weight tile for only 128 tokens, 3,060 launches
+of the indexer's paired projection, a scalar FP32 router, and intermediates written to memory in FP32. `gufo bench`, 3
+repetitions, each step on top of the one before:
+
+| step | `pp64` | `pp256` | `pp512` | `pp2048` |
+| --- | ---: | ---: | ---: | ---: |
+| base (`c5110a8`) | 347.0 | 721.9 | 868.1 | 987.0 |
+| `256×128` tiles for 5-bit dense projections from 256 tokens; gate and up in one expert kernel with SwiGLU in registers; query RoPE inside `MlaAbsorb`; one launch for all of the indexer's token groups | 348.8 | 738.1 | 897.8 | 1,012.1 |
+| router on the BF16 matrix cores in two passes (high and low half of each input); 2 fewer registers per tile kernel, so 8 waves fit | 369.1 | 754.5 | 919.1 | 1,040.3 |
+| prefetch of the second activation row in full `256×128` tiles | 369.0 | 756.0 | 918.6 | 1,051.3 |
+| `wv_b`, gate and HaloTQ quantization in one kernel, without the FP16 buffer between them; loads along each token's row in `wv_b` | 367.8 | 756.4 | 919.6 | 1,059.7 |
+| expert outputs summed from FP16 slots | 371.6 | 766.1 | 930.3 | 1,067.6 |
+| attention gate stored as FP16 `sigmoid(gate)` | 373.7 | 774.7 | 944.7 | 1,077.4 |
+
+Final build against the base, alternating (base, new, new, base), mean of two runs in tok/s:
+
+| | `pp16` | `pp32` | `pp64` | `pp256` | `pp512` | `pp2048` | `pp4096` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 141.3 | 223.9 | 347.4 | 719.5 | 865.5 | 984.5 | 954.5 |
+| new | 155.4 | 244.7 | 374.4 | 773.9 | 940.7 | 1,073.6 | 1,032.4 |
+| | +10.0% | +9.3% | +7.7% | +7.6% | +8.7% | +9.0% | +8.2% |
+
+The shared kernels help the other formats too (one run each): `Q4_K_M` 290.4 → 307.8 at `pp64`, 793.7 → 832.7 at `pp512` and
+980.4 → 1,019.4 at `pp2048`; EXL3 4.0 bpw 763.5 → 776.1 at `pp512` and 887 → 904 at `pp2048`. Decode does not change: 24.06 and
+24.08 tok/s on a 400-token prompt. (`gufo bench`'s `tg128` read 33.2 and 61.6, but on text that differs between the builds.)
+
+**Results must not depend on the pass's size.** The FP16 gate was first used from 256 tokens on only, as its `256×128` tile
+is slow for few tokens (`pp64` 340). `--chunkcheck 399` then went from identical to KL 0.0083 and 109 of 113 same top tokens.
+Now every tile shape can store the FP16 gate, so prompt passes of any size compute the same bits, and short ones gain as well.
+Two more cases of the kind were fixed: the router's exact kernel for one-token passes, and an older one, `wo` on the split-K verify
+kernel in passes of up to 16 tokens (0.60 on one logit at a one-token tail on the base). `--chunkcheck` at 100, 255, 399, 500 and 511
+of 512 tokens and `--passcheck` 2 and 8 report no difference.
+
+**Rounding.** The FP16 gate, FP16 slots and the two-pass router (about 1e-5 relative) round differently from the base, so greedy
+replies can differ from earlier builds. Perplexity over 24 chunks of 4,096 tokens, 12 of Gufo's documentation and 12 of its C++
+code, compared chunk by chunk:
+
+| | base | new | change, all | prose | code |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HaloTQ 4.0 bpw | 4.645 | 4.638 | -0.16% ± 0.18% | -0.31% ± 0.35% | -0.01% ± 0.06% |
+| `Q4_K_M` | 4.604 | 4.597 | -0.15% ± 0.09% | -0.33% ± 0.16% | +0.03% ± 0.04% |
+
+No loss on either. `Q4_K_M` takes only the router from this list and passes `--chunkcheck` at 399 and 511.
+
+Not taken: the loads along a token's row for partial tiles and FP32 inputs. They cost those kernels up to 245 spilled registers
+(`Q5_K`), which GGUF prefill would have paid. Retained.

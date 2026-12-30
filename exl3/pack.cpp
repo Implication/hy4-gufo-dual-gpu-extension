@@ -50,13 +50,12 @@ constexpr std::uint64_t kSampleBytes = 64;
 }  // namespace
 
 std::unique_ptr<Pack> Pack::Open(const std::filesystem::path& directory,
-                                 std::string* error) {
+                                 std::string* error, std::string_view only) {
   std::unique_ptr<Pack> pack(new Pack());
   pack->directory_ = directory;
   const std::string config_text = ReadFile(directory / "config.json");
   if (config_text.empty()) {
-    SetError(error,
-             "EXL3 checkpoint has no config.json: " + directory.string());
+    SetError(error, "checkpoint has no config.json: " + directory.string());
     return nullptr;
   }
   try {
@@ -67,9 +66,15 @@ std::unique_ptr<Pack> Pack::Open(const std::filesystem::path& directory,
   }
   std::vector<std::filesystem::path> files;
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
-    if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors")
-      files.push_back(entry.path());
+  if (!only.empty()) {
+    files.push_back(directory / std::filesystem::path(only));
+  } else {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(directory, ec)) {
+      if (entry.is_regular_file(ec) &&
+          entry.path().extension() == ".safetensors")
+        files.push_back(entry.path());
+    }
   }
   if (ec || files.empty()) {
     SetError(error,

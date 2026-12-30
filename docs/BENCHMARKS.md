@@ -2,7 +2,8 @@
 
 The release benchmarks, one card per model:
 
-- [Hy4.1 Flash](hy4.1-flash/BENCHMARKS.md): AngelSlim `Q4_K_M` with DFly2.1
+- [Hy4.1 Flash](hy4.1-flash/BENCHMARKS.md): HaloTQ 4.0bpw, EXL3 4.0bpw and
+  AngelSlim `Q4_K_M` with DFly2.1
 - [Hy4 Flash](hy4-flash/BENCHMARKS.md): turboderp EXL3 `sc_4.00bpw` with
   `DFly2-B6`
 
