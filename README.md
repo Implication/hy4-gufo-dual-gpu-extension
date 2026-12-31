@@ -15,13 +15,54 @@ DFly2.1. It is experimental.
 - [Hy4 Flash](#hy4-flash)
 - [Build with Gufo](#build-with-gufo)
 
-More: [benchmarks](docs/BENCHMARKS.md), [quality](docs/QUALITY.md),
-[experiments](docs/EXPERIMENTS.md), [design](docs/PLAN.md) and
-[changelog](CHANGELOG.md).
+More: [dual-GPU guide](docs/DUAL_GPU.md), [benchmarks](docs/BENCHMARKS.md),
+[quality](docs/QUALITY.md), [experiments](docs/EXPERIMENTS.md),
+[design](docs/PLAN.md) and [changelog](CHANGELOG.md).
 
-Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
+Upstream maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
-## Install
+## Dual-GPU Mode (RDNA 4 + Strix Halo)
+
+This fork extends `franzmoca/hy4-gufo-extension` (`v0.7.0`) with an opt-in
+**dual-GPU execution path** (`HY4_DUAL_GPU=1`) pairing a discrete RDNA 4 GPU
+(`gfx1201`, e.g. Radeon AI PRO R9700 32 GiB) with an AMD Strix Halo APU
+(`gfx1151`, 128 GiB UMA) over PCIe/USB4:
+
+- **Fat-binary RDNA 4 (`gfx1201`) ports:** FP16/BF16 WMMA (`hy4_f16_mm`,
+  `hy4_kernels`), HaloTQ INT8 WMMA (`halotq.hip.cpp`), and BF16 WMMA sparse
+  indexer (`IndexerScoreWmmaGfx12`).
+- **Intra-layer hot-expert splitting:** caches top-K Zipfian experts per layer
+  plus the always-active core, KV cache, and `DFly2.1` drafter on the discrete
+  GPU while Strix Halo runs cold MoE experts concurrently.
+- **Halo-hosted vision sidecar:** runs `mmproj-Hy4.1-flash-BF16.gguf` on Strix
+  Halo (`gfx1151`, zero discrete-GPU VRAM cost) and stages embeddings to the
+  core GPU.
+- **Headline results (`Hy4.1-flash-HaloTQ-v4` 4.0 bpw + `DFly2.1`, `256K` ctx,
+  `hot=112`):** `35.6 s` cold load, **`1,611.8 tok/s`** cold prefill (`40.9K`),
+  **`60.9 tok/s`** decode at `51.8%` draft acceptance (`56.3 tok/s` on Rust
+  code at `71.5%` draft acc), and clean `512K` context support (`hot=76`).
+
+See [docs/DUAL_GPU.md](docs/DUAL_GPU.md) for architecture diagrams, tuning
+knobs, quick-start commands, and full benchmarks.
+
+```sh
+gufo extension install https://github.com/Implication/hy4-gufo-dual-gpu-extension --yes
+```
+
+### Credits & Upstream
+
+This repository builds directly on the work of the upstream projects and
+open-weight releases that made these results possible:
+
+- **Original Extension & HaloTQ:** [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension) (`v0.7.0`) and [HaloTQ](https://github.com/franzmoca/HaloTQ) by Francesco Moca ([@franzmoca](https://github.com/franzmoca))
+- **Runtime:** [Gufo](https://github.com/gufo-org/gufo) (`gufo-org/gufo`)
+- **Base Model & Drafter:** [Tencent Hy4.1 Flash](https://huggingface.co/tencent/Hy4.1-flash) and `DFly2.1`
+- **Model Weights & Sidecars Benchmarked:**
+  - [Tsuru93/Hy4.1-flash-HaloTQ-v4](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) (`4.0 bpw` HaloTQ pack)
+  - [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) (`Q4_K_M` GGUF + FP8 Engram)
+  - [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`mmproj-Hy4.1-flash-BF16.gguf` vision sidecar)
+
+## Install (Upstream)
 
 ```sh
 gufo extension install hy4flash        # the newest release in Gufo's registry
