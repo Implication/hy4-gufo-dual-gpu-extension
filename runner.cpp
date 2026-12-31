@@ -1674,7 +1674,9 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   std::shared_ptr<VisionEncoder> vision;
   if (!vision_path.empty()) {
     std::unique_ptr<VisionEncoder> loaded_vision = VisionEncoder::Load(
-        vision_path, model->config().n_embd, model->stream(), &load_error);
+        vision_path, model->config().n_embd, model->stream(), &load_error,
+        model->dual_gpu() ? model->halo_dev() : -1,
+        model->dual_gpu() ? model->core_dev() : -1);
     if (!loaded_vision) {
       set_error("Failed to load the Hy4 Flash vision sidecar: " + load_error);
       return nullptr;

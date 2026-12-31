@@ -45,9 +45,12 @@ public:
   VisionEncoder& operator=(const VisionEncoder&) = delete;
 
   /// `out_width` is the language model's hidden size; work runs on `stream`.
+  /// In dual-GPU mode, pass `device` (e.g. Halo gfx1151) and `core_device` so
+  /// the gfx11-only vision kernels run on `device` and encoded rows are copied
+  /// back to `core_device`.
   [[nodiscard]] static std::unique_ptr<VisionEncoder> Load(
       const std::string& path, std::uint32_t out_width, hipStream_t stream,
-      std::string* error);
+      std::string* error, int device = -1, int core_device = -1);
   /// SHA-256 (hex) of the GGUF file, computed once.
   [[nodiscard]] const std::string& Identity() const;
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
@@ -79,6 +82,9 @@ private:
   mutable std::string identity_;
   std::uint32_t out_width_ = 0;
   hipStream_t stream_ = nullptr;
+  int device_ = -1;
+  int core_device_ = -1;
+  bool owns_stream_ = false;
   Projection patch_, merge_, project_;
   std::vector<Layer> layers_;
   float* positions_ = nullptr;   // [grid][grid][hidden]

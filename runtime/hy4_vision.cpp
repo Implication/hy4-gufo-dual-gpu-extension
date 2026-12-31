@@ -80,6 +80,18 @@ private:
   std::size_t alignment_, slack_, bytes_ = 0;
 };
 
+struct DeviceGuard {
+  int restore = -1;
+  explicit DeviceGuard(int target, int prev) : restore(prev) {
+    if (target >= 0)
+      (void)hipSetDevice(target);
+  }
+  ~DeviceGuard() {
+    if (restore >= 0)
+      (void)hipSetDevice(restore);
+  }
+};
+
 }  // namespace
 
 DeviceRows::~DeviceRows() {
@@ -88,14 +100,19 @@ DeviceRows::~DeviceRows() {
 }
 
 VisionEncoder::~VisionEncoder() {
+  DeviceGuard guard(device_, core_device_);
   if (weights_)
     (void)hipFree(weights_);
+  if (owns_stream_ && stream_)
+    (void)hipStreamDestroy(stream_);
 }
 
 std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
                                                    std::uint32_t out_width,
                                                    hipStream_t stream,
-                                                   std::string* error) {
+                                                   std::string* error,
+                                                   int device,
+                                                   int core_device) {
   auto reader = core::GgufReader::OpenFile(path, error);
   if (!reader)
     return nullptr;
@@ -125,7 +142,16 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
   e->path_ = path;
   e->out_width_ = out_width;
   e->stream_ = stream;
+  e->device_ = device;
+  e->core_device_ = core_device;
   e->layers_.resize(kLayers);
+  DeviceGuard guard(device, core_device);
+  if (device >= 0) {
+    if (!Check("stream create", hipStreamCreate(&e->stream_), error))
+      return nullptr;
+    e->owns_stream_ = true;
+    stream = e->stream_;
+  }
 
   // Every weight has a place in one allocation and a step that fills it from
   // `staging`, pinned memory for the largest tensor.
@@ -323,6 +349,7 @@ std::shared_ptr<const DeviceRows> VisionEncoder::Encode(const std::uint8_t* rgb,
   const std::uint32_t ow = gw / kMerge;
   const std::uint32_t merged = oh * ow;
   hipStream_t st = stream_;
+  DeviceGuard guard(device_, core_device_);
 
   // An image takes whole tiles of rows; its last patch fills the last one.
   std::vector<vision::PatchPosition> order;
@@ -422,6 +449,38 @@ std::shared_ptr<const DeviceRows> VisionEncoder::Encode(const std::uint8_t* rgb,
   const hipError_t status = hipStreamSynchronize(st);
   if (!ok || !Check("encode", status, error))
     return nullptr;
+  if (device_ >= 0 && core_device_ >= 0 && device_ != core_device_) {
+    const std::size_t out_bytes =
+        std::size_t{oh} * (ow + 1) * out_width_ * sizeof(float);
+    // Stage encoded image embeddings through host memory rather than calling
+    // hipMemcpyPeer across USB4, which can trigger R9700 SDMA0 read faults on
+    // Halo device-heap addresses.
+    Buffer host_stage;
+    if (!host_stage.AllocateHost(out_bytes, error) ||
+        !Check("image download",
+               hipMemcpy(host_stage.data, out.data, out_bytes,
+                         hipMemcpyDeviceToHost),
+               error)) {
+      return nullptr;
+    }
+    if (!Check("device switch", hipSetDevice(core_device_), error))
+      return nullptr;
+    float* core_out = nullptr;
+    if (!Check("output allocation", hipMalloc(&core_out, out_bytes), error)) {
+      (void)hipSetDevice(device_);
+      return nullptr;
+    }
+    const hipError_t cp =
+        hipMemcpy(core_out, host_stage.data, out_bytes, hipMemcpyHostToDevice);
+    (void)hipSetDevice(device_);
+    if (!Check("image upload to core", cp, error)) {
+      (void)hipSetDevice(core_device_);
+      (void)hipFree(core_out);
+      (void)hipSetDevice(device_);
+      return nullptr;
+    }
+    return std::make_shared<DeviceRows>(core_out, oh * (ow + 1), out_width_);
+  }
   auto result =
       std::make_shared<DeviceRows>(out.As<float>(), oh * (ow + 1), out_width_);
   out.data = nullptr;
