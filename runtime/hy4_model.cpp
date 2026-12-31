@@ -24,6 +24,7 @@
 #include "runtime/hy4_config.hpp"
 #include "runtime/hy4_engram.hpp"
 #include "runtime/hy4_internal.hpp"
+#include "runtime/hy4_requant.hpp"
 #include "runtime/hy4_runtime.hpp"
 
 namespace gufo::models::hy4_flash {
@@ -367,6 +368,13 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     (void)hipSetDevice(m->halo_dev_);
   }
 
+  const CoreRequantMode core_requant =
+      m->dual_gpu_ ? ParseCoreRequantMode(std::getenv("HY4_DUAL_CORE_REQUANT"))
+                   : CoreRequantMode::kOff;
+  std::uint32_t requant_count = 0;
+  std::uint64_t requant_src_bytes = 0;
+  std::uint64_t requant_dst_bytes = 0;
+
   auto get = [&](const std::string& name, bool required, Tensor* out) -> bool {
     const auto* t = r.FindTensor(name);
     if (!t) {
@@ -378,19 +386,33 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
         *error = "hipSetDevice(core_dev) failed for " + name;
         return false;
       }
+      const int orig_type = static_cast<int>(t->type);
+      const int dst_type =
+          CoreRequantTargetType(core_requant, name, orig_type, t->dimensions);
+      std::vector<std::uint8_t> requant_buf;
+      const void* upload_ptr = t->data;
+      std::size_t upload_bytes = t->size_bytes;
+      if (dst_type != orig_type) {
+        requant_buf = RequantizeQ8_0(t->data, t->size_bytes, dst_type);
+        upload_ptr = requant_buf.data();
+        upload_bytes = requant_buf.size();
+        ++requant_count;
+        requant_src_bytes += t->size_bytes;
+        requant_dst_bytes += upload_bytes;
+      }
       void* dev = nullptr;
-      if (hipMalloc(&dev, t->size_bytes) != hipSuccess) {
+      if (hipMalloc(&dev, upload_bytes) != hipSuccess) {
         *error = "core_dev out of memory for " + name;
         return false;
       }
       m->allocations_.push_back(dev);
       if (core_stage) {
-        const auto* src = static_cast<const std::uint8_t*>(t->data);
+        const auto* src = static_cast<const std::uint8_t*>(upload_ptr);
         auto* dst = static_cast<std::uint8_t*>(dev);
         std::size_t off = 0;
-        while (off < t->size_bytes) {
+        while (off < upload_bytes) {
           const std::size_t chunk =
-              std::min<std::size_t>(kCoreStageBytes, t->size_bytes - off);
+              std::min<std::size_t>(kCoreStageBytes, upload_bytes - off);
           std::memcpy(core_stage, src + off, chunk);
           if (hipMemcpy(dst + off, core_stage, chunk, hipMemcpyHostToDevice) !=
               hipSuccess) {
@@ -399,14 +421,14 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
           }
           off += chunk;
         }
-      } else if (hipMemcpy(dev, t->data, t->size_bytes,
+      } else if (hipMemcpy(dev, upload_ptr, upload_bytes,
                            hipMemcpyHostToDevice) != hipSuccess) {
         *error = "core_dev hipMemcpy failed for " + name;
         return false;
       }
-      m->resident_bytes_ += t->size_bytes;
+      m->resident_bytes_ += upload_bytes;
       out->data = dev;
-      out->type = static_cast<int>(t->type);
+      out->type = dst_type;
       out->dims = t->dimensions;
       return true;
     }
@@ -502,6 +524,15 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
   if (!finished) {
     *error = finish_error;
     return nullptr;
+  }
+  if (requant_count > 0) {
+    std::fprintf(stderr,
+                 "hy4: dual-gpu core requant=%s converted %u Q8_0 tensors "
+                 "(%.2f GiB -> %.2f GiB, saved %.2f GiB)\n",
+                 CoreRequantModeName(core_requant), requant_count,
+                 requant_src_bytes / 1073741824.0,
+                 requant_dst_bytes / 1073741824.0,
+                 (requant_src_bytes - requant_dst_bytes) / 1073741824.0);
   }
   for (const auto& l : w.layers) {
     if (l.engram_gate && l.engram_gate.type != 0) {
