@@ -996,6 +996,9 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       const std::uint32_t K =
           std::min(m->hot_experts_per_layer_, c.n_expert);
       std::vector<std::vector<std::uint32_t>> hot_ids(c.n_layer);
+      std::vector<std::vector<std::pair<std::uint32_t, std::uint64_t>>>
+          prof_entries(c.n_layer);
+      bool has_profile_counts = false;
       if (const char* pf = std::getenv("HY4_DUAL_HOT_PROFILE")) {
         std::ifstream in(pf);
         std::string line;
@@ -1003,16 +1006,93 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
         while (il < c.n_layer && std::getline(in, line)) {
           std::istringstream iss(line);
           std::string tok;
-          while (hot_ids[il].size() < K && (iss >> tok)) {
+          while (iss >> tok) {
             const std::size_t col = tok.find(':');
             const std::uint32_t id = static_cast<std::uint32_t>(
                 std::strtoul(tok.substr(0, col).c_str(), nullptr, 10));
-            if (id < c.n_expert) hot_ids[il].push_back(id);
+            std::uint64_t cnt = 0;
+            if (col != std::string::npos) {
+              cnt = std::strtoull(tok.substr(col + 1).c_str(), nullptr, 10);
+              if (cnt > 0) has_profile_counts = true;
+            }
+            if (id < c.n_expert) prof_entries[il].emplace_back(id, cnt);
           }
           ++il;
         }
         std::fprintf(stderr, "hy4 halotq: loaded hot-expert profile from %s\n",
                      pf);
+      }
+      const bool adaptive = [&]() {
+        const char* ad = std::getenv("HY4_DUAL_HOT_ADAPTIVE");
+        return ad && ad[0] != '\0' && ad[0] != '0' && has_profile_counts;
+      }();
+      std::vector<std::uint32_t> target_k(c.n_layer, K);
+      if (adaptive) {
+        std::uint32_t moe_layers = 0;
+        std::vector<double> layer_tot(c.n_layer, 0.0);
+        for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+          if (m->layer_experts_on_core_[il]) continue;
+          ++moe_layers;
+          for (const auto& [id, cnt] : prof_entries[il])
+            layer_tot[il] += static_cast<double>(cnt);
+        }
+        const std::uint32_t min_k = std::min<std::uint32_t>(16, K);
+        for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il)
+          target_k[il] = m->layer_experts_on_core_[il] ? 0 : min_k;
+        struct Cand {
+          double p;
+          std::uint32_t il;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(std::size_t{moe_layers} * c.n_expert);
+        double uniform_hit = 0.0;
+        for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+          if (m->layer_experts_on_core_[il] || layer_tot[il] <= 0.0) continue;
+          const auto& pe = prof_entries[il];
+          for (std::size_t i = 0; i < pe.size(); ++i) {
+            const double p = static_cast<double>(pe[i].second) / layer_tot[il];
+            if (i < K) uniform_hit += p;
+            if (i >= min_k) cands.push_back({p, il});
+          }
+        }
+        std::sort(cands.begin(), cands.end(),
+                  [](const Cand& a, const Cand& b) { return a.p > b.p; });
+        std::uint64_t rem =
+            std::uint64_t{moe_layers} * (K > min_k ? K - min_k : 0);
+        for (const Cand& cand : cands) {
+          if (rem == 0) break;
+          if (target_k[cand.il] < c.n_expert) {
+            ++target_k[cand.il];
+            --rem;
+          }
+        }
+        double adapt_hit = 0.0;
+        std::uint32_t kmin = c.n_expert, kmax = 0;
+        for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+          if (m->layer_experts_on_core_[il]) continue;
+          kmin = std::min(kmin, target_k[il]);
+          kmax = std::max(kmax, target_k[il]);
+          if (layer_tot[il] > 0.0) {
+            const auto& pe = prof_entries[il];
+            for (std::size_t i = 0; i < pe.size() && i < target_k[il]; ++i)
+              adapt_hit += static_cast<double>(pe[i].second) / layer_tot[il];
+          }
+        }
+        if (moe_layers > 0) {
+          std::fprintf(stderr,
+                       "hy4 halotq: adaptive hot-expert budget (avg K=%u, "
+                       "range [%u..%u], est hit %.1f%% -> %.1f%%)\n",
+                       K, kmin, kmax, 100.0 * uniform_hit / moe_layers,
+                       100.0 * adapt_hit / moe_layers);
+        }
+      }
+      for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+        if (m->layer_experts_on_core_[il]) continue;
+        const std::uint32_t lk = target_k[il];
+        for (const auto& [id, cnt] : prof_entries[il]) {
+          if (hot_ids[il].size() >= lk) break;
+          hot_ids[il].push_back(id);
+        }
       }
       auto core_alloc = [&](auto** ptr, std::size_t count) -> bool {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*ptr)>>;
@@ -1086,9 +1166,10 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
         if (m->layer_experts_on_core_[il]) continue;
         std::vector<std::uint32_t>& ids = hot_ids[il];
+        const std::uint32_t lk = target_k[il];
         std::vector<bool> seen(c.n_expert, false);
         for (std::uint32_t id : ids) seen[id] = true;
-        for (std::uint32_t id = 0; id < c.n_expert && ids.size() < K; ++id) {
+        for (std::uint32_t id = 0; id < c.n_expert && ids.size() < lk; ++id) {
           if (!seen[id]) {
             ids.push_back(id);
             seen[id] = true;
