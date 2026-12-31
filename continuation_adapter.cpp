@@ -44,7 +44,8 @@ std::size_t RegisteredSpan(const unsigned char* host, std::size_t bytes) {
 }
 
 hipError_t DualCopySnapshot(int core_dev, void* dst, const void* src,
-                            std::size_t bytes, bool to_host) {
+                            std::size_t bytes, hipStream_t stream,
+                            bool to_host) {
   if (!bytes || !dst || !src) return hipSuccess;
   if (const hipError_t e = hipSetDevice(core_dev); e != hipSuccess) return e;
   auto* d = static_cast<unsigned char*>(dst);
@@ -54,7 +55,8 @@ hipError_t DualCopySnapshot(int core_dev, void* dst, const void* src,
   while (bytes > 0) {
     const auto* host = to_host ? d : s;
     const std::size_t chunk = std::max<std::size_t>(1, RegisteredSpan(host, bytes));
-    if (const hipError_t e = hipMemcpy(d, s, chunk, kind); e != hipSuccess)
+    if (const hipError_t e = hipMemcpyAsync(d, s, chunk, kind, stream);
+        e != hipSuccess)
       return e;
     d += chunk;
     s += chunk;
@@ -469,7 +471,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot, cach
       std::memcpy(bytes.data(), source, bytes.size());
     } else if (model_->dual_gpu()) {
       Check(DualCopySnapshot(model_->core_dev(), bytes.data(), source,
-                             bytes.size(), /*to_host=*/true));
+                             bytes.size(), transfer.Native(), /*to_host=*/true));
     } else {
       Check(hip::CopySnapshotToHost(bytes.data(), source, bytes.size(), transfer.Native()));
     }
@@ -515,7 +517,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(cache::Slot& slot, cache::Comp
         std::memcpy(destination, bytes.data(), bytes.size());
       } else if (model_->dual_gpu()) {
         Check(DualCopySnapshot(model_->core_dev(), destination, bytes.data(),
-                               bytes.size(), /*to_host=*/false));
+                               bytes.size(), transfer.Native(), /*to_host=*/false));
       } else {
         Check(hip::CopySnapshotToDevice(destination, bytes.data(), bytes.size(),
                                         transfer));
@@ -566,7 +568,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(const cache::Slot& sl
         std::memcpy(destination, source, end - first);
       } else if (model_->dual_gpu()) {
         Check(DualCopySnapshot(model_->core_dev(), destination, source,
-                               end - first, /*to_host=*/true));
+                               end - first, transfer.Native(), /*to_host=*/true));
       } else {
         Check(hip::CopySnapshotToHost(destination, source, end - first, transfer.Native()));
       }
@@ -607,7 +609,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(cache::Slot& slot, cache
           std::memcpy(destination, source, end - first);
         } else if (model_->dual_gpu()) {
           Check(DualCopySnapshot(model_->core_dev(), destination, source,
-                                 end - first, /*to_host=*/false));
+                                 end - first, transfer.Native(), /*to_host=*/false));
         } else {
           Check(hip::CopySnapshotToDevice(destination, source, end - first,
                                           transfer));
