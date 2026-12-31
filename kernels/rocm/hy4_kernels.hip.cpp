@@ -2575,6 +2575,39 @@ __global__ void __launch_bounds__(256, 2)
 
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
+#if defined(__GFX12__)
+      using Bf16Vec8 = __attribute__((ext_vector_type(8))) __bf16;
+      const int kk = ks * 16 + half * 8;
+      const Bf16Vec8 b0 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_w[nw * 32 + l16][kk]);
+      const Bf16Vec8 b1 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_w[nw * 32 + 16 + l16][kk]);
+      const Bf16Vec8 a0 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_xhi[mw * 32 + l16][kk]);
+      const Bf16Vec8 a1 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_xhi[mw * 32 + 16 + l16][kk]);
+      acc[0][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b0, acc[0][0]);
+      acc[0][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b1, acc[0][1]);
+      acc[1][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b0, acc[1][0]);
+      acc[1][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b1, acc[1][1]);
+      const Bf16Vec8 l0 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_xlo[mw * 32 + l16][kk]);
+      const Bf16Vec8 l1 =
+          *reinterpret_cast<const Bf16Vec8*>(&s_xlo[mw * 32 + 16 + l16][kk]);
+      accl[0][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(l0, b0, accl[0][0]);
+      accl[0][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(l0, b1, accl[0][1]);
+      accl[1][0] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(l1, b0, accl[1][0]);
+      accl[1][1] =
+          __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(l1, b1, accl[1][1]);
+      __builtin_amdgcn_sched_barrier(0);
+#else
       const int kk = ks * 16;
       const Bf16Vec16 b0 =
           *reinterpret_cast<const Bf16Vec16*>(&s_w[nw * 32 + l16][kk]);
@@ -2605,6 +2638,7 @@ __global__ void __launch_bounds__(256, 2)
       accl[1][1] =
           __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(l1, b1, accl[1][1]);
       __builtin_amdgcn_sched_barrier(0);
+#endif
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
@@ -2619,7 +2653,11 @@ __global__ void __launch_bounds__(256, 2)
       if (gr < m)
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
+#if defined(__GFX12__)
+          const uint32_t gt = t0 + mw * 32 + ti * 16 + 8 * half + e;
+#else
           const uint32_t gt = t0 + mw * 32 + ti * 16 + 2 * e + half;
+#endif
           if (gt < n)
             y[(uint64_t)gt * m + gr] = acc[ti][ri][e] + accl[ti][ri][e];
         }
@@ -3299,14 +3337,45 @@ constexpr uint32_t kMlaPvTiles = kMlaDv / kMlaSplit / 16;  // 8
 
 using MlaHalf16 =
     __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using MlaHalf8 =
+    __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16;
 using MlaFloat8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-__device__ __forceinline__ MlaFloat8 MlaWmma(MlaHalf16 a, MlaHalf16 b,
-                                             MlaFloat8 c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#if defined(__GFX12__)
+using MlaHalfFrag = MlaHalf8;
+#else
+using MlaHalfFrag = MlaHalf16;
+#endif
+
+__device__ __forceinline__ constexpr uint32_t MlaWmmaRow(uint32_t i,
+                                                         uint32_t half) {
+#if defined(__GFX12__)
+  return 8u * half + i;
+#else
+  return 2u * i + half;
+#endif
 }
 
-__device__ __forceinline__ MlaHalf16 MlaLoad16(const _Float16* p) {
+__device__ __forceinline__ MlaFloat8 MlaWmma(MlaHalfFrag a, MlaHalfFrag b,
+                                             MlaFloat8 c) {
+#if defined(__GFX12__)
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#endif
+}
+
+__device__ __forceinline__ MlaHalfFrag MlaLoadFrag(const _Float16* p,
+                                                   uint32_t half) {
+#if defined(__GFX12__)
+  union {
+    MlaHalf8 h;
+    uint4 u;
+  } v;
+  v.u = *reinterpret_cast<const uint4*>(p + 8u * half);
+  return v.h;
+#else
+  (void)half;
   union {
     MlaHalf16 h;
     uint4 u[2];
@@ -3314,6 +3383,7 @@ __device__ __forceinline__ MlaHalf16 MlaLoad16(const _Float16* p) {
   v.u[0] = *reinterpret_cast<const uint4*>(p);
   v.u[1] = *reinterpret_cast<const uint4*>(p + 8);
   return v.h;
+#endif
 }
 
 // The key position of slot j of token t, or -1 when the slot holds no visible
@@ -3363,13 +3433,13 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
                                      : 0u;
 
   // This wave's slice of the 16 heads' queries, binary16.
-  MlaHalf16 qa[kMlaQkSteps];
+  MlaHalfFrag qa[kMlaQkSteps];
   {
     const _Float16* qr = q + ((uint64_t)t * heads + h0 + hg + row) * kMlaDk +
                          sub * (kMlaDk / kMlaSplit);
 #pragma unroll
     for (uint32_t s = 0; s < kMlaQkSteps; ++s)
-      qa[s] = MlaLoad16(qr + s * 16);
+      qa[s] = MlaLoadFrag(qr + s * 16, half);
   }
   if (tid < kMlaHeads) {
     m_s[tid] = sinks ? sinks[h0 + tid] : -INFINITY;
@@ -3420,13 +3490,14 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
       for (uint32_t s = 0; s < kMlaQkSteps; ++s)
 #pragma unroll
         for (uint32_t b = 0; b < kB; ++b)
-          sc[b] = MlaWmma(qa[s], MlaLoad16(kr + b * 16 * kMlaKtPitch + s * 16),
+          sc[b] = MlaWmma(qa[s],
+                          MlaLoadFrag(kr + b * 16 * kMlaKtPitch + s * 16, half),
                           sc[b]);
 #pragma unroll
       for (uint32_t b = 0; b < kB; ++b)
 #pragma unroll
         for (uint32_t i = 0; i < 8; ++i)
-          part[sub][hg + 2 * i + half][b * 16 + row] = sc[b][i];
+          part[sub][hg + MlaWmmaRow(i, half)][b * 16 + row] = sc[b][i];
     }
     __syncthreads();
 
@@ -3474,20 +3545,36 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
     // Rescale and accumulate this wave's output dimensions.
 #pragma unroll
     for (uint32_t i = 0; i < 8; ++i) {
-      const float a = alpha_s[hg + 2 * i + half];
+      const float a = alpha_s[hg + MlaWmmaRow(i, half)];
 #pragma unroll
       for (uint32_t c = 0; c < kMlaPvTiles; ++c)
         acc[c][i] *= a;
     }
 #pragma unroll
     for (uint32_t b = 0; b < kMlaTile / 16; ++b) {
-      const MlaHalf16 pa =
-          MlaLoad16(probs + (hg + row) * kMlaProbPitch + b * 16);
+      const MlaHalfFrag pa =
+          MlaLoadFrag(probs + (hg + row) * kMlaProbPitch + b * 16, half);
 #pragma unroll
       for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
         // Tiles c and c + 1 hold the even and odd dimensions of 32: lane
         // row's word of each key carries both.
         const uint32_t d = sub * (kMlaDv / kMlaSplit) + c * 16 + 2 * row;
+#if defined(__GFX12__)
+        uint32_t ev[4], od[4];
+#pragma unroll
+        for (uint32_t k = 0; k < 8; k += 2) {
+          const uint32_t kk = half * 8 + k;
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, ev), acc[c]);
+        acc[c + 1] =
+            MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, od), acc[c + 1]);
+#else
         uint32_t ev[8], od[8];
 #pragma unroll
         for (uint32_t k = 0; k < 16; k += 2) {
@@ -3500,6 +3587,7 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
         }
         acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
         acc[c + 1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1]);
+#endif
       }
     }
     __syncthreads();
@@ -3507,7 +3595,7 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
 
 #pragma unroll
   for (uint32_t i = 0; i < 8; ++i) {
-    const uint32_t h = hg + 2 * i + half;
+    const uint32_t h = hg + MlaWmmaRow(i, half);
     const float l = l_s[h];
     const float inv = l > 0.0f ? 1.0f / l : 0.0f;
     _Float16* orow = out + ((uint64_t)t * heads + h0 + h) * kMlaDv +
@@ -3558,14 +3646,14 @@ __global__ void __launch_bounds__(512)
   const uint32_t h_wave = kToks == 2 ? (qg % 32) : qg;
   const uint32_t t_valid = t_wave < n ? t_wave : (n - 1);
 
-  MlaHalf16 qa[kMlaQkSteps];
+  MlaHalfFrag qa[kMlaQkSteps];
   {
     const _Float16* qr = q +
                          ((uint64_t)t_valid * kHeads + h_wave + row) * kMlaDk +
                          sub * (kMlaDk / kMlaSplit);
 #pragma unroll
     for (uint32_t s = 0; s < kMlaQkSteps; ++s)
-      qa[s] = MlaLoad16(qr + s * 16);
+      qa[s] = MlaLoadFrag(qr + s * 16, half);
   }
   if (tid < kQ) {
     const uint32_t h = kToks == 2 ? (tid % 32) : tid;
@@ -3643,7 +3731,8 @@ __global__ void __launch_bounds__(512)
       for (uint32_t s = 0; s < kMlaQkSteps; ++s)
 #pragma unroll
         for (uint32_t b = 0; b < 2; ++b)
-          sc[b] = MlaWmma(qa[s], MlaLoad16(kr + b * 16 * kMlaKtPitch + s * 16),
+          sc[b] = MlaWmma(qa[s],
+                          MlaLoadFrag(kr + b * 16 * kMlaKtPitch + s * 16, half),
                           sc[b]);
     }
     // Exchange 16 keys at a time so part[4][64][16] stays 16 KiB.
@@ -3655,7 +3744,7 @@ __global__ void __launch_bounds__(512)
     for (uint32_t b = 0; b < 2; ++b) {
 #pragma unroll
       for (uint32_t i = 0; i < 8; ++i)
-        part[sub][qg + 2 * i + half][row] = sc[b][i];
+        part[sub][qg + MlaWmmaRow(i, half)][row] = sc[b][i];
       __syncthreads();
       if ((kl >> 2) == b) {
         const uint32_t base_k = (kl & 3) * 4;
@@ -3717,18 +3806,34 @@ __global__ void __launch_bounds__(512)
     if (active_w) {
 #pragma unroll
       for (uint32_t i = 0; i < 8; ++i) {
-        const float a = alpha_s[qg + 2 * i + half];
+        const float a = alpha_s[qg + MlaWmmaRow(i, half)];
 #pragma unroll
         for (uint32_t c = 0; c < kMlaPvTiles; ++c)
           acc[c][i] *= a;
       }
 #pragma unroll
       for (uint32_t b = 0; b < 2; ++b) {
-        const MlaHalf16 pa =
-            MlaLoad16(probs + (qg + row) * kMlaProbPitch + b * 16);
+        const MlaHalfFrag pa =
+            MlaLoadFrag(probs + (qg + row) * kMlaProbPitch + b * 16, half);
 #pragma unroll
         for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
           const uint32_t d = sub * (kMlaDv / kMlaSplit) + c * 16 + 2 * row;
+#if defined(__GFX12__)
+          uint32_t ev[4], od[4];
+#pragma unroll
+          for (uint32_t k = 0; k < 8; k += 2) {
+            const uint32_t kk = half * 8 + k;
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+                kt + (b * 16 + kk) * kMlaKtPitch + d);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+                kt + (b * 16 + kk + 1) * kMlaKtPitch + d);
+            ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+            od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+          }
+          acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, ev), acc[c]);
+          acc[c + 1] =
+              MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, od), acc[c + 1]);
+#else
           uint32_t ev[8], od[8];
 #pragma unroll
           for (uint32_t k = 0; k < 16; k += 2) {
@@ -3742,6 +3847,7 @@ __global__ void __launch_bounds__(512)
           acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
           acc[c + 1] =
               MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1]);
+#endif
         }
       }
     }
@@ -3752,8 +3858,8 @@ __global__ void __launch_bounds__(512)
     return;
 #pragma unroll
   for (uint32_t i = 0; i < 8; ++i) {
-    const uint32_t qidx = qg + 2 * i + half;
-    const uint32_t h = h_wave + 2 * i + half;
+    const uint32_t qidx = qg + MlaWmmaRow(i, half);
+    const uint32_t h = h_wave + MlaWmmaRow(i, half);
     const float l = l_s[qidx];
     const float inv = l > 0.0f ? 1.0f / l : 0.0f;
     _Float16* orow = out + ((uint64_t)t_wave * kHeads + h) * kMlaDv +
@@ -3842,21 +3948,22 @@ __global__ void __launch_bounds__(512)
     for (uint32_t b = 0; b < kAbsMaxK / 32; ++b)
       dv[c][b] = b < nope / 32 ? wd[o * (nope / 32) + b] : 0.0f;
   }
-  MlaHalf16 bv[2] = {MlaLoad16(wr[0]), MlaLoad16(wr[1])};
+  MlaHalfFrag bv[2] = {MlaLoadFrag(wr[0], half), MlaLoadFrag(wr[1], half)};
   __syncthreads();
 
   MlaFloat8 acc[kAbsTiles][2] = {};
   MlaFloat8 part[kAbsTiles][2] = {};
   for (uint32_t s = 0; s < steps; ++s) {
     const uint32_t kk = s * 16;
-    MlaHalf16 nb[2] = {bv[0], bv[1]};
+    MlaHalfFrag nb[2] = {bv[0], bv[1]};
     if (s + 1 < steps) {
-      nb[0] = MlaLoad16(wr[0] + kk + 16);
-      nb[1] = MlaLoad16(wr[1] + kk + 16);
+      nb[0] = MlaLoadFrag(wr[0] + kk + 16, half);
+      nb[1] = MlaLoadFrag(wr[1] + kk + 16, half);
     }
 #pragma unroll
     for (uint32_t r = 0; r < kAbsTiles; ++r) {
-      const MlaHalf16 a = MlaLoad16(xs + (r * 16 + row) * pitch + kk);
+      const MlaHalfFrag a =
+          MlaLoadFrag(xs + (r * 16 + row) * pitch + kk, half);
 #pragma unroll
       for (uint32_t c = 0; c < 2; ++c)
         part[r][c] = MlaWmma(a, bv[c], part[r][c]);
@@ -3889,7 +3996,7 @@ __global__ void __launch_bounds__(512)
     for (uint32_t c = 0; c < 2; ++c)
 #pragma unroll
       for (uint32_t i = 0; i < 8; ++i)
-        os[(2 * i + half) * kAbsOutPitch + o0 + c * 16 + row] =
+        os[MlaWmmaRow(i, half) * kAbsOutPitch + o0 + c * 16 + row] =
             (_Float16)acc[r][c][i];
     __syncthreads();
     for (uint32_t i = tid; i < 16 * (kAbsOut / 8); i += blockDim.x) {
