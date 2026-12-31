@@ -22,7 +22,7 @@ Single-GPU behavior is untouched when `HY4_DUAL_GPU` is unset or `0`.
 - **RDNA 4 (`gfx1201`) — RX 9070 / RX 9070 XT and any `gfx1201` eGPU/PCIe card:**  
   Works out of the box with the same `gfx1151;gfx1201` fat binary. On **16 GiB** cards (RX 9070 / 9070 XT), lower `HY4_DUAL_HOT_EXPERTS` (start at `0`–`24`) and use `--context 65536` or `131072` so the core + KV + drafter fit comfortably inside 16 GiB.
 - **RDNA 3 (`gfx1100` / `gfx1101` / `gfx1102`, e.g. RX 7900 XTX / XT / GRE):**  
-  Gufo and `hy4-gufo-extension` are natively RDNA 3 (`gfx11`) engines, so **no kernel rewrites are required**. See [Adapting for RDNA 3 Discrete GPUs](#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series) below for the exact 3-line CMake/code change (written so either a human or a coding agent can apply it cleanly).
+  *(Untested speculation)* Gufo and `hy4-gufo-extension` are natively RDNA 3 (`gfx11`) engines, so no kernel rewrites should be required. See [Section 7](#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series-untested) below for an untested starting guide intended for a coding LLM or tinkerer.
 - **USB4 vs. OCuLink vs. Desktop PCIe:**  
   On `Hy4.1-flash`, **USB4 vs. OCuLink barely matters**. Because LatentMoE compresses the MoE activation down to `1536` dims before crossing the cable, USB4 accounts for only **`~1.5–2 ms` of a `100 ms` decode step (`~1.5–2%`)** and **`~4%` net in prefill**. OCuLink was not tested here, and you do not need it for `Hy4.1-flash` (it only becomes a major factor on non-LatentMoE models with wider hidden states).
 
@@ -200,6 +200,7 @@ xychart-beta
 ```
 
 **BF16 WMMA Indexer (`IndexerScoreWmmaGfx12`) on untouched `Q4_K_M` (`256K` ctx, `hot=72`):**
+- **Evaluation note:** No formal academic eval suite (MMLU, SWE-bench, KL-divergence) was run; capability was evaluated qualitatively by having the model build a 3D browser game (`3` prompts, `69` turns, `66` tool calls) and an interactive research website written in **[Blood](https://blood-lang.org/)** (a brand-new programming language absent from its training data; `9` prompts, `353` turns, `354` tool calls, up to `239K` context).
 - Cold needle recall: `40,863` tok → **`1,248.0 t/s`** prefill; `153,067` tok → **`1,199.2 t/s`** prefill (only `3.9%` drop across `3.7×` depth, exact recall).
 - Live coding-agent sessions (`122` reqs post-fix, `210.3K` max ctx, `0` GPU faults):
   - `128K–192K` prefill `>=500`: `718 → 793 t/s` (**+10.4%**); cached TTFT `330 → 279 ms` (**−15.5%**)
@@ -227,9 +228,12 @@ xychart-beta
 
 ---
 
-## 7. Adapting for RDNA 3 Discrete GPUs (RX 7900 Series)
+## 7. Adapting for RDNA 3 Discrete GPUs (RX 7900 Series — Untested)
 
-Gufo and `hy4-gufo-extension` are natively RDNA 3 (`gfx11`) engines, so an RDNA 3 eGPU/dGPU (`gfx1100` for RX 7900 XTX / XT / GRE, `gfx1101` for RX 7800 XT / 7700 XT, `gfx1102` for RX 7600) needs **zero WMMA kernel ports**.
+> [!WARNING]
+> **Untested speculation:** None of the RDNA 3 discrete GPU steps below have been tested on real hardware. They are written as a reasoned starting point for a coding LLM or contributor who has an RDNA 3 dGPU + Strix Halo box.
+
+Gufo and `hy4-gufo-extension` are natively RDNA 3 (`gfx11`) engines, so an RDNA 3 eGPU/dGPU (`gfx1100` for RX 7900 XTX / XT / GRE, `gfx1101` for RX 7800 XT / 7700 XT, `gfx1102` for RX 7600) should need **zero WMMA kernel ports**.
 
 If you (or a coding agent) want to build for an RDNA 3 discrete GPU + Strix Halo:
 
