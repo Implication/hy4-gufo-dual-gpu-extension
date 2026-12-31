@@ -555,7 +555,7 @@ bool Model::AllocScratch(std::string* error) {
   // rest of their max_chunk_ rows is mapped only for wider passes
   // (AcquireWidePasses), where device memory is demand-mapped.
   const std::uint32_t resident = std::min(max_chunk_, kResidentRows);
-  if (resident < max_chunk_) {
+  if (!dual_gpu_ && resident < max_chunk_) {
     std::size_t bytes = 0;
     Scratch sizing;
     if (!AllocScratchRows(sizing, max_chunk_, resident, nullptr, &bytes))
