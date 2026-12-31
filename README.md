@@ -21,12 +21,15 @@ More: [dual-GPU guide](docs/DUAL_GPU.md), [benchmarks](docs/BENCHMARKS.md),
 
 Upstream maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
-## Dual-GPU Mode (RDNA 4 + Strix Halo)
+## Dual-GPU Mode (RDNA 4 / RDNA 3 eGPU + Strix Halo)
 
-This fork extends `franzmoca/hy4-gufo-extension` (`v0.7.0`) with an opt-in
-**dual-GPU execution path** (`HY4_DUAL_GPU=1`) pairing a discrete RDNA 4 GPU
-(`gfx1201`, e.g. Radeon AI PRO R9700 32 GiB) with an AMD Strix Halo APU
-(`gfx1151`, 128 GiB UMA) over PCIe/USB4:
+This fork extends [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension) (`v0.7.0`) with an opt-in
+**dual-GPU execution path** (`HY4_DUAL_GPU=1`) pairing a discrete AMD GPU
+(tested on **Radeon AI PRO R9700 `gfx1201`**, compatible with **RX 9070 / 9070 XT**
+and any RDNA 4 `gfx1201` eGPU/PCIe card, plus a 3-line guide for **RDNA 3**
+cards) with an AMD Strix Halo APU (`gfx1151`, 128 GiB UMA). USB4 and OCuLink
+perform nearly identically on `Hy4.1-flash` because LatentMoE compresses
+inter-GPU transfers to `1536` dims (`~1.5–2%` decode overhead).
 
 - **Fat-binary RDNA 4 (`gfx1201`) ports:** FP16/BF16 WMMA (`hy4_f16_mm`,
   `hy4_kernels`), HaloTQ INT8 WMMA (`halotq.hip.cpp`), and BF16 WMMA sparse
@@ -42,10 +45,15 @@ This fork extends `franzmoca/hy4-gufo-extension` (`v0.7.0`) with an opt-in
   **`60.9 tok/s`** decode at `51.8%` draft acceptance (`56.3 tok/s` on Rust
   code at `71.5%` draft acc), and clean `512K` context support (`hot=76`).
 
-See [docs/DUAL_GPU.md](docs/DUAL_GPU.md) for architecture diagrams, tuning
-knobs, quick-start commands, and full benchmarks.
+See [docs/DUAL_GPU.md](docs/DUAL_GPU.md) for the full setup guide, architecture
+diagrams, chronological timeline, separated benchmarks, opt-in flags,
+terminology encyclopedia, RDNA 3 adaptation guide, and roadmap.
 
 ```sh
+# Option 1: Build the self-contained image (Gufo minimal Nix runtime, no Ubuntu base)
+podman build -t hy4-dual-gpu .
+
+# Option 2: Install directly into an existing Gufo environment
 gufo extension install https://github.com/Implication/hy4-gufo-dual-gpu-extension --yes
 ```
 
