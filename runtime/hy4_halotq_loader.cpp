@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
@@ -349,10 +351,100 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     }
   }
 
+  // Optional Dual-GPU mode: Core + KV + Drafter + hot experts on discrete
+  // core_dev_ (e.g. R9700 gfx1201), cold routed MoE experts on integrated
+  // Strix Halo (halo_dev_ gfx1151).
+  const char* dual_env = std::getenv("HY4_DUAL_GPU");
+  if (dual_env && std::string_view(dual_env) == "1") {
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) == hipSuccess && ndev >= 2) {
+      int found_halo = -1;
+      int found_core = -1;
+      for (int d = 0; d < ndev; ++d) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, d) != hipSuccess) continue;
+        if (prop.integrated != 0 && found_halo < 0) found_halo = d;
+        if (prop.integrated == 0 && found_core < 0) found_core = d;
+      }
+      if (found_halo >= 0 && found_core >= 0) {
+        m->dual_gpu_ = true;
+        m->halo_dev_ = found_halo;
+        m->core_dev_ = found_core;
+        std::uint32_t prefill_chunk = 2048;
+        if (const char* ce = std::getenv("HY4_DUAL_PREFILL_CHUNK")) {
+          const int v = std::atoi(ce);
+          if (v >= static_cast<int>(kVecMax) && v <= 4096)
+            prefill_chunk = static_cast<std::uint32_t>(v);
+        }
+        m->max_chunk_ = prefill_chunk;
+        std::uint32_t core_exp_layers = 0;
+        if (const char* le = std::getenv("HY4_DUAL_CORE_EXPERT_LAYERS")) {
+          const int v = std::atoi(le);
+          if (v >= 0 && v <= 64)
+            core_exp_layers = static_cast<std::uint32_t>(v);
+        }
+        std::uint32_t hot_k = 80;
+        if (const char* he = std::getenv("HY4_DUAL_HOT_EXPERTS")) {
+          const int v = std::atoi(he);
+          if (v >= 0 && v <= static_cast<int>(c.n_expert))
+            hot_k = static_cast<std::uint32_t>(v);
+        }
+        m->hot_experts_per_layer_ = hot_k;
+        if (const char* po = std::getenv("HY4_DUAL_HOT_PROFILE_OUT")) {
+          if (po[0] != '\0') m->hot_profile_out_ = po;
+        }
+        m->layer_experts_on_core_.assign(c.n_layer, false);
+        for (std::uint32_t il = c.n_dense_lead;
+             il < c.n_layer && (il - c.n_dense_lead) < core_exp_layers; ++il) {
+          m->layer_experts_on_core_[il] = true;
+        }
+        int can_c2h = 0, can_h2c = 0;
+        (void)hipDeviceCanAccessPeer(&can_c2h, found_core, found_halo);
+        (void)hipDeviceCanAccessPeer(&can_h2c, found_halo, found_core);
+        (void)hipSetDevice(found_core);
+        hipError_t e1 = hipDeviceEnablePeerAccess(found_halo, 0);
+        if (e1 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+        (void)hipSetDevice(found_halo);
+        hipError_t e2 = hipDeviceEnablePeerAccess(found_core, 0);
+        if (e2 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+        std::fprintf(stderr,
+                     "hy4 halotq: DUAL-GPU enabled (core_dev=%d, halo_dev=%d, "
+                     "peer=%d/%d, max_chunk=%u, core_expert_layers=%u, "
+                     "hot_experts=%u)\n",
+                     found_core, found_halo, can_c2h, can_h2c, m->max_chunk_,
+                     core_exp_layers, hot_k);
+      }
+    }
+  }
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->core_dev_);
+  }
   if (hipStreamCreateWithFlags(&m->stream_, hipStreamNonBlocking) != hipSuccess) {
     Fail(error, "hy4 halotq: hipStreamCreate failed");
     return nullptr;
   }
+
+  auto is_halo_expert = [&](std::string_view name) -> bool {
+    if (!m->dual_gpu_) return false;
+    if (!(name.ends_with(".ffn_gate_exps.weight") ||
+          name.ends_with(".ffn_up_exps.weight") ||
+          name.ends_with(".ffn_down_exps.weight")))
+      return false;
+    if (name.starts_with("blk.")) {
+      const std::size_t dot = name.find('.', 4);
+      if (dot != std::string_view::npos) {
+        std::uint32_t il = 0;
+        for (std::size_t p = 4; p < dot; ++p) {
+          if (name[p] < '0' || name[p] > '9') return true;
+          il = il * 10 + static_cast<std::uint32_t>(name[p] - '0');
+        }
+        if (il < m->layer_experts_on_core_.size() &&
+            m->layer_experts_on_core_[il])
+          return false;
+      }
+    }
+    return true;
+  };
 
   // Parse and strictly validate manifest tensor table BEFORE mapping or
   // allocating any GPU memory.
@@ -586,19 +678,94 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     m->halotq_identity_ = id_hash.FinishHex();
   }
 
-  gufo::hip::WeightAllocator alloc(total_bytes);
+  std::uint64_t halo_total = 0;
+  std::uint64_t core_total = 0;
+  for (const auto& [tname, te] : table) {
+    const std::uint64_t tb =
+        te.is_halotq ? (te.codes_bytes + te.scales_bytes) : te.bytes;
+    if (is_halo_expert(tname))
+      halo_total += tb;
+    else
+      core_total += tb;
+  }
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->halo_dev_);
+  }
+  gufo::hip::WeightAllocator alloc(m->dual_gpu_ ? halo_total : total_bytes);
   auto upload = gufo::hip::WeightUpload::Create(regions, error);
   if (!upload) return nullptr;
-  std::fprintf(stderr, "hy4 halotq: uploading %.2f GiB from %s (%s)\n",
-               total_bytes / 1073741824.0, dir_path.c_str(),
-               alloc.placement() == gufo::hip::Placement::kMalloc
-                   ? "device heap"
-                   : "managed");
+  if (m->dual_gpu_) {
+    std::fprintf(stderr,
+                 "hy4 halotq: dual-gpu uploading %.2f GiB experts to halo_dev=%d "
+                 "(%s) + %.2f GiB core to core_dev=%d\n",
+                 halo_total / 1073741824.0, m->halo_dev_,
+                 alloc.placement() == gufo::hip::Placement::kMalloc
+                     ? "device heap"
+                     : "managed",
+                 core_total / 1073741824.0, m->core_dev_);
+  } else {
+    std::fprintf(stderr, "hy4 halotq: uploading %.2f GiB from %s (%s)\n",
+                 total_bytes / 1073741824.0, dir_path.c_str(),
+                 alloc.placement() == gufo::hip::Placement::kMalloc
+                     ? "device heap"
+                     : "managed");
+  }
+
+  constexpr std::size_t kCoreStageBytes = 64ULL << 20;
+  void* core_stage = nullptr;
+  struct FreeCoreStage {
+    void*& p;
+    ~FreeCoreStage() {
+      if (p) (void)hipHostFree(p);
+    }
+  } free_core_stage{core_stage};
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->core_dev_);
+    if (hipHostMalloc(&core_stage, kCoreStageBytes, hipHostMallocDefault) !=
+        hipSuccess) {
+      core_stage = nullptr;
+    }
+    (void)hipSetDevice(m->halo_dev_);
+  }
+
+  auto copy_to_core = [&](const void* src_ptr, std::size_t bytes,
+                          void** out_dev, const std::string& label) -> bool {
+    if (hipSetDevice(m->core_dev_) != hipSuccess)
+      return Fail(error, "hy4 halotq: hipSetDevice(core_dev) failed for " + label);
+    void* dev = nullptr;
+    if (hipMalloc(&dev, std::max<std::size_t>(bytes, 64)) != hipSuccess)
+      return Fail(error, "hy4 halotq: core_dev OOM for " + label);
+    m->allocations_.push_back(dev);
+    if (core_stage) {
+      const auto* src = static_cast<const std::uint8_t*>(src_ptr);
+      auto* dst = static_cast<std::uint8_t*>(dev);
+      std::size_t off = 0;
+      while (off < bytes) {
+        const std::size_t chunk =
+            std::min<std::size_t>(kCoreStageBytes, bytes - off);
+        std::memcpy(core_stage, src + off, chunk);
+        if (hipMemcpy(dst + off, core_stage, chunk, hipMemcpyHostToDevice) !=
+            hipSuccess)
+          return Fail(error, "hy4 halotq: core_dev staged hipMemcpy failed for " + label);
+        off += chunk;
+      }
+    } else if (hipMemcpy(dev, src_ptr, bytes, hipMemcpyHostToDevice) !=
+               hipSuccess) {
+      return Fail(error, "hy4 halotq: core_dev hipMemcpy failed for " + label);
+    }
+    m->resident_bytes_ += bytes;
+    *out_dev = dev;
+    return true;
+  };
 
   auto alloc_dev = [&](void** out, std::size_t bytes) -> bool {
+    if (m->dual_gpu_) (void)hipSetDevice(m->halo_dev_);
     if (alloc.Allocate(out, std::max<std::size_t>(bytes, 64)) != hipSuccess)
       return Fail(error, "hy4 halotq: device out of memory");
-    m->allocations_.push_back(*out);
+    if (m->dual_gpu_)
+      m->halo_allocations_.push_back(*out);
+    else
+      m->allocations_.push_back(*out);
     m->resident_bytes_ += bytes;
     return true;
   };
@@ -611,17 +778,30 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     }
     const TensorEntry& e = it->second;
     const std::uint32_t sidx = shard_index.at(e.shard);
+    const auto* region_base =
+        static_cast<const std::uint8_t*>(regions[sidx].data);
+    const bool to_core = m->dual_gpu_ && !is_halo_expert(name);
     if (e.is_halotq) {
       if (!halotq::ValidMode(e.v, e.step_bits))
         return Fail(error, "hy4 halotq: invalid mode on " + name);
       void* d_codes = nullptr;
       void* d_scales = nullptr;
-      if (!alloc_dev(&d_codes, e.codes_bytes) ||
-          !alloc_dev(&d_scales, e.scales_bytes))
-        return false;
-      if (!upload->Copy(sidx, e.codes_offset, e.codes_bytes, d_codes, error) ||
-          !upload->Copy(sidx, e.scales_offset, e.scales_bytes, d_scales, error))
-        return false;
+      if (to_core) {
+        if (!copy_to_core(region_base + e.codes_offset, e.codes_bytes, &d_codes,
+                          name + ".codes") ||
+            !copy_to_core(region_base + e.scales_offset, e.scales_bytes,
+                          &d_scales, name + ".scales"))
+          return false;
+      } else {
+        if (!alloc_dev(&d_codes, e.codes_bytes) ||
+            !alloc_dev(&d_scales, e.scales_bytes))
+          return false;
+        if (!upload->Copy(sidx, e.codes_offset, e.codes_bytes, d_codes,
+                          error) ||
+            !upload->Copy(sidx, e.scales_offset, e.scales_bytes, d_scales,
+                          error))
+          return false;
+      }
       out->type = kTypeHaloTq;
       out->data = nullptr;
       if (e.experts > 1) {
@@ -639,8 +819,13 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       return true;
     }
     void* dev = nullptr;
-    if (!alloc_dev(&dev, e.bytes)) return false;
-    if (!upload->Copy(sidx, e.offset, e.bytes, dev, error)) return false;
+    if (to_core) {
+      if (!copy_to_core(region_base + e.offset, e.bytes, &dev, name))
+        return false;
+    } else {
+      if (!alloc_dev(&dev, e.bytes)) return false;
+      if (!upload->Copy(sidx, e.offset, e.bytes, dev, error)) return false;
+    }
     out->data = dev;
     out->type = e.ggml_type;
     out->dims = e.dims;
@@ -741,12 +926,198 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
   }
 
   std::string finish_err;
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->halo_dev_);
+  }
   const bool finished = upload->Finish(&finish_err);
   upload.reset();
   if (!ok) return nullptr;
   if (!finished) {
     Fail(error, finish_err);
     return nullptr;
+  }
+
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->halo_dev_);
+    if (hipStreamCreateWithFlags(&m->halo_stream_, hipStreamNonBlocking) !=
+        hipSuccess)
+      return Fail(error, "hy4 halotq: halo_stream creation failed"), nullptr;
+    for (hipEvent_t& e : m->ev_to_core_) {
+      if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess)
+        return Fail(error, "hy4 halotq: ev_to_core creation failed"), nullptr;
+    }
+    auto halo_alloc = [&](auto** ptr, std::size_t count) -> bool {
+      using T = std::remove_pointer_t<std::remove_reference_t<decltype(*ptr)>>;
+      const std::size_t bytes = std::max<std::size_t>(count, 1) * sizeof(T);
+      void* v = nullptr;
+      if (hipMalloc(&v, bytes) != hipSuccess ||
+          hipMemset(v, 0, bytes) != hipSuccess)
+        return false;
+      m->halo_allocations_.push_back(v);
+      *ptr = static_cast<T*>(v);
+      return true;
+    };
+    const std::size_t max_n = std::max<std::size_t>(kVecMax, m->max_chunk_);
+    const std::size_t slots =
+        max_n * std::max<std::size_t>(1, c.n_expert_used);
+    m->halo_max_tiles_ =
+        hy4_f16_routed_max_tiles(static_cast<std::uint32_t>(slots), c.n_expert);
+    const std::size_t plan_ints = std::max<std::size_t>(
+        hy4_expert_plan_ints(),
+        slots + (c.n_expert + 1) + m->halo_max_tiles_);
+    const std::size_t ffn_a_elems =
+        slots * std::max<std::size_t>(c.n_ff_exp, c.n_latent);
+    const std::size_t ffn_b_elems = slots * c.n_ff_exp;
+    const std::size_t ffn_c_elems =
+        slots * std::max<std::size_t>(c.n_ff_exp, c.n_latent);
+    if (!halo_alloc(&m->halo_latent_, max_n * c.n_latent) ||
+        !halo_alloc(&m->halo_ids_, slots) ||
+        !halo_alloc(&m->halo_route_w_, slots) ||
+        !halo_alloc(&m->halo_route_plan_, plan_ints) ||
+        !halo_alloc(&m->halo_ffn_a_, ffn_a_elems) ||
+        !halo_alloc(&m->halo_ffn_b_, ffn_b_elems) ||
+        !halo_alloc(&m->halo_ffn_c_, ffn_c_elems) ||
+        !halo_alloc(&m->halo_moe_, max_n * c.n_latent) ||
+        hipDeviceSynchronize() != hipSuccess) {
+      Fail(error, "hy4 halotq: halo MoE scratch allocation failed");
+      return nullptr;
+    }
+    (void)hipSetDevice(m->core_dev_);
+    for (hipEvent_t& e : m->ev_to_halo_) {
+      if (e) {
+        (void)hipEventDestroy(e);
+        e = nullptr;
+      }
+      if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess)
+        return Fail(error, "hy4 halotq: ev_to_halo creation failed"), nullptr;
+    }
+    // Intra-layer HaloTQ hot-expert cache on core_dev_ (R9700).
+    if (m->hot_experts_per_layer_ > 0 && c.n_expert > 0) {
+      const std::uint32_t K =
+          std::min(m->hot_experts_per_layer_, c.n_expert);
+      std::vector<std::vector<std::uint32_t>> hot_ids(c.n_layer);
+      if (const char* pf = std::getenv("HY4_DUAL_HOT_PROFILE")) {
+        std::ifstream in(pf);
+        std::string line;
+        std::uint32_t il = 0;
+        while (il < c.n_layer && std::getline(in, line)) {
+          std::istringstream iss(line);
+          std::string tok;
+          while (hot_ids[il].size() < K && (iss >> tok)) {
+            const std::size_t col = tok.find(':');
+            const std::uint32_t id = static_cast<std::uint32_t>(
+                std::strtoul(tok.substr(0, col).c_str(), nullptr, 10));
+            if (id < c.n_expert) hot_ids[il].push_back(id);
+          }
+          ++il;
+        }
+        std::fprintf(stderr, "hy4 halotq: loaded hot-expert profile from %s\n",
+                     pf);
+      }
+      auto core_alloc = [&](auto** ptr, std::size_t count) -> bool {
+        using T = std::remove_pointer_t<std::remove_reference_t<decltype(*ptr)>>;
+        const std::size_t bytes = std::max<std::size_t>(count, 1) * sizeof(T);
+        void* v = nullptr;
+        if (hipMalloc(&v, bytes) != hipSuccess ||
+            hipMemset(v, 0, bytes) != hipSuccess)
+          return false;
+        m->allocations_.push_back(v);
+        *ptr = static_cast<T*>(v);
+        return true;
+      };
+      if (!core_alloc(&m->core_hot_ids_, slots) ||
+          !core_alloc(&m->core_hot_w_, slots) ||
+          !core_alloc(&m->core_hot_moe_, max_n * c.n_latent)) {
+        Fail(error, "hy4 halotq: core hot-expert scratch allocation failed");
+        return nullptr;
+      }
+      if (!m->hot_profile_out_.empty()) {
+        if (!core_alloc(&m->route_counts_,
+                        std::size_t{c.n_layer} * c.n_expert)) {
+          Fail(error, "hy4 halotq: route_counts allocation failed");
+          return nullptr;
+        }
+      }
+      std::uint64_t hot_bytes_total = 0;
+      auto upload_hot_halotq = [&](const std::string& tname,
+                                   const std::vector<std::uint32_t>& ids,
+                                   Tensor* out) -> bool {
+        const auto it = table.find(tname);
+        if (it == table.end() || !it->second.is_halotq)
+          return Fail(error, "hy4 halotq: missing hot tensor " + tname);
+        const TensorEntry& te = it->second;
+        const std::uint32_t sidx = shard_index.at(te.shard);
+        const auto* base = static_cast<const std::uint8_t*>(regions[sidx].data);
+        const std::size_t exp_code_bytes = te.codes_bytes / te.experts;
+        const std::size_t exp_scale_bytes = te.scales_bytes / te.experts;
+        const std::size_t total_code_bytes = ids.size() * exp_code_bytes;
+        const std::size_t total_scale_bytes = ids.size() * exp_scale_bytes;
+        std::vector<std::uint8_t> h_codes(total_code_bytes);
+        std::vector<std::uint8_t> h_scales(total_scale_bytes);
+        for (std::size_t k = 0; k < ids.size(); ++k) {
+          const std::size_t eid = ids[k];
+          std::memcpy(h_codes.data() + k * exp_code_bytes,
+                      base + te.codes_offset + eid * exp_code_bytes,
+                      exp_code_bytes);
+          std::memcpy(h_scales.data() + k * exp_scale_bytes,
+                      base + te.scales_offset + eid * exp_scale_bytes,
+                      exp_scale_bytes);
+        }
+        void* d_codes = nullptr;
+        void* d_scales = nullptr;
+        if (!copy_to_core(h_codes.data(), total_code_bytes, &d_codes,
+                          tname + ".hot_codes") ||
+            !copy_to_core(h_scales.data(), total_scale_bytes, &d_scales,
+                          tname + ".hot_scales"))
+          return false;
+        hot_bytes_total += total_code_bytes + total_scale_bytes;
+        out->type = kTypeHaloTq;
+        out->data = nullptr;
+        out->dims = {te.in, te.out, static_cast<std::uint64_t>(ids.size())};
+        out->halotq = {static_cast<const std::uint32_t*>(d_codes),
+                       static_cast<const float*>(d_scales),
+                       te.in,
+                       te.out,
+                       static_cast<std::uint32_t>(ids.size()),
+                       te.v,
+                       te.step_bits};
+        return true;
+      };
+      for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+        if (m->layer_experts_on_core_[il]) continue;
+        std::vector<std::uint32_t>& ids = hot_ids[il];
+        std::vector<bool> seen(c.n_expert, false);
+        for (std::uint32_t id : ids) seen[id] = true;
+        for (std::uint32_t id = 0; id < c.n_expert && ids.size() < K; ++id) {
+          if (!seen[id]) {
+            ids.push_back(id);
+            seen[id] = true;
+          }
+        }
+        std::vector<std::int32_t> hmap(c.n_expert, -1);
+        for (std::uint32_t k = 0; k < ids.size(); ++k)
+          hmap[ids[k]] = static_cast<std::int32_t>(k);
+        Layer& l = w.layers[il];
+        if (!core_alloc(&l.hot_map, c.n_expert) ||
+            hipMemcpy(l.hot_map, hmap.data(),
+                      c.n_expert * sizeof(std::int32_t),
+                      hipMemcpyHostToDevice) != hipSuccess) {
+          Fail(error, "hy4 halotq: hot_map upload failed");
+          return nullptr;
+        }
+        if (!upload_hot_halotq(blk(il, "ffn_gate_exps.weight"), ids,
+                               &l.hot_gate_exps) ||
+            !upload_hot_halotq(blk(il, "ffn_up_exps.weight"), ids,
+                               &l.hot_up_exps) ||
+            !upload_hot_halotq(blk(il, "ffn_down_exps.weight"), ids,
+                               &l.hot_down_exps))
+          return nullptr;
+      }
+      std::fprintf(stderr,
+                   "hy4 halotq: cached %u hot experts/layer on core_dev=%d "
+                   "(%.2f GiB)\n",
+                   K, m->core_dev_, hot_bytes_total / 1073741824.0);
+    }
   }
 
   if (!m->AllocScratch(error)) return nullptr;

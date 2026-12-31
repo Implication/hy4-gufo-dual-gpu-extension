@@ -632,6 +632,18 @@ bool Model::AllocScratch(std::string* error) {
       return Fail(error, "hy4: HaloTQ scratch allocation failed");
     }
     halotq_scratch_ = {xq, xq_words, xs, xs_floats};
+    if (dual_gpu_) {
+      if (hipSetDevice(halo_dev_) != hipSuccess)
+        return Fail(error, "hy4: hipSetDevice(halo_dev) failed for HaloTQ scratch");
+      std::uint32_t* hxq = nullptr;
+      float* hxs = nullptr;
+      const bool ok_h = DeviceAlloc(&hxq, xq_words, &halo_allocations_) &&
+                        DeviceAlloc(&hxs, xs_floats, &halo_allocations_);
+      (void)hipSetDevice(core_dev_);
+      if (!ok_h)
+        return Fail(error, "hy4: Halo HaloTQ scratch allocation failed");
+      halo_halotq_scratch_ = {hxq, xq_words, hxs, xs_floats};
+    }
   }
   std::uint8_t* sample_scratch = nullptr;
   hy4_sample_result* sample_out = nullptr;
@@ -2443,14 +2455,20 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   };
   const bool experts_on_core =
       il < m.layer_experts_on_core_.size() && m.layer_experts_on_core_[il];
-  if (m.dual_gpu_ && !batched && !experts_on_core &&
+  const bool is_halotq_exps =
+      l.gate_exps.type == kTypeHaloTq && l.up_exps.type == kTypeHaloTq &&
+      l.down_exps.type == kTypeHaloTq && ex.halotq_scratch != nullptr &&
+      m.halo_halotq_scratch_.xq != nullptr;
+  const bool is_dual_fp32_exps =
       dual_fp32_type(l.gate_exps.type) && dual_fp32_type(l.up_exps.type) &&
       dual_fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 &&
-      f % 256 == 0) {
+      f % 256 == 0;
+  if (m.dual_gpu_ && !batched && !experts_on_core &&
+      (is_dual_fp32_exps || is_halotq_exps)) {
     // Dual-GPU concurrent LatentMoE pipeline:
     // 1) R9700 (core_dev_): router + routed_down -> posted-write push to Halo.
-    // 2) Halo (halo_dev_, halo_stream_): 16 routed experts -> posted-write push back.
-    // 3) R9700 (core_dev_, st): run ffn_shexp IN PARALLEL while Halo computes experts!
+    // 2) Halo (halo_dev_, halo_stream_): cold routed experts -> posted-write push back.
+    // 3) R9700 (core_dev_, st): run ffn_shexp + hot experts IN PARALLEL!
     // 4) R9700 (core_dev_, st): wait on Halo event -> routed_up + add s.shared.
     if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
                 error))
@@ -2483,23 +2501,36 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hipSetDevice(m.halo_dev_));
     hipStream_t hst = m.halo_stream_;
     HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
-    if (n > 1)
-      HY4_CHECK(hy4_expert_plan(m.halo_ids_, slots, m.halo_route_plan_, hst));
-    const std::int32_t* hplan = n > 1 ? m.halo_route_plan_ : nullptr;
-    HY4_CHECK(hy4_gemv_experts_mixed(
-        l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
-        l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), m.halo_latent_,
-        used, m.halo_ids_, hplan, m.halo_route_w_, c.swiglu_clamp[il],
-        m.halo_ffn_c_, f, c.n_latent, slots, n, hst));
-    HY4_CHECK(hy4_gemv_experts(l.down_exps.type, l.down_exps.data, nullptr,
-                               ExpertBytes(l.down_exps), m.halo_ffn_c_, 1,
-                               m.halo_ids_, hplan, nullptr, 0.0f, m.halo_ffn_a_,
-                               c.n_latent, f, slots, n, hst));
+    float* halo_exp_out = m.halo_ffn_a_;
+    if (is_halotq_exps) {
+      if (!halotq::rocm::HaloTqMoeDecode(
+              l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
+              m.halo_latent_, m.halo_ids_, m.halo_route_w_, c.swiglu_clamp[il],
+              n, used, m.halo_ffn_a_, m.halo_ffn_b_, m.halo_ffn_c_,
+              m.halo_halotq_scratch_, hst)) {
+        (void)hipSetDevice(m.core_dev_);
+        return Fail(error, "hy4: Halo HaloTQ routed decode failed");
+      }
+      halo_exp_out = m.halo_ffn_c_;
+    } else {
+      if (n > 1)
+        HY4_CHECK(hy4_expert_plan(m.halo_ids_, slots, m.halo_route_plan_, hst));
+      const std::int32_t* hplan = n > 1 ? m.halo_route_plan_ : nullptr;
+      HY4_CHECK(hy4_gemv_experts_mixed(
+          l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+          l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps),
+          m.halo_latent_, used, m.halo_ids_, hplan, m.halo_route_w_,
+          c.swiglu_clamp[il], m.halo_ffn_c_, f, c.n_latent, slots, n, hst));
+      HY4_CHECK(hy4_gemv_experts(l.down_exps.type, l.down_exps.data, nullptr,
+                                 ExpertBytes(l.down_exps), m.halo_ffn_c_, 1,
+                                 m.halo_ids_, hplan, nullptr, 0.0f,
+                                 m.halo_ffn_a_, c.n_latent, f, slots, n, hst));
+    }
     if (use_hot) {
-      HY4_CHECK(hy4_sum_slots_masked(m.halo_ffn_a_, m.halo_ids_, m.halo_moe_, n,
+      HY4_CHECK(hy4_sum_slots_masked(halo_exp_out, m.halo_ids_, m.halo_moe_, n,
                                      used, c.n_latent, hst));
     } else {
-      HY4_CHECK(hy4_sum_slots(m.halo_ffn_a_, m.halo_moe_, n, used, c.n_latent,
+      HY4_CHECK(hy4_sum_slots(halo_exp_out, m.halo_moe_, n, used, c.n_latent,
                               hst));
     }
     HY4_CHECK(hy4_peer_copy_bytes(
@@ -2515,21 +2546,32 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex, error))
       return false;
     if (use_hot) {
-      if (n > 1)
-        HY4_CHECK(hy4_expert_plan(m.core_hot_ids_, slots, s.route_plan, st));
-      const std::int32_t* cplan = n > 1 ? s.route_plan : nullptr;
-      HY4_CHECK(hy4_gemv_experts_mixed(
-          l.hot_gate_exps.type, l.hot_gate_exps.data,
-          ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
-          l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), s.latent, used,
-          m.core_hot_ids_, cplan, m.core_hot_w_, c.swiglu_clamp[il], s.ffn_c, f,
-          c.n_latent, slots, n, st));
-      HY4_CHECK(hy4_gemv_experts(
-          l.hot_down_exps.type, l.hot_down_exps.data, nullptr,
-          ExpertBytes(l.hot_down_exps), s.ffn_c, 1, m.core_hot_ids_, cplan,
-          nullptr, 0.0f, s.ffn_a, c.n_latent, f, slots, n, st));
-      HY4_CHECK(hy4_sum_slots_masked(s.ffn_a, m.core_hot_ids_, m.core_hot_moe_,
-                                     n, used, c.n_latent, st));
+      float* core_exp_out = s.ffn_a;
+      if (is_halotq_exps) {
+        if (!halotq::rocm::HaloTqMoeDecode(
+                l.hot_gate_exps.halotq, l.hot_up_exps.halotq,
+                l.hot_down_exps.halotq, s.latent, m.core_hot_ids_,
+                m.core_hot_w_, c.swiglu_clamp[il], n, used, s.ffn_a, s.ffn_b,
+                s.ffn_c, *ex.halotq_scratch, st))
+          return Fail(error, "hy4: core HaloTQ hot decode failed");
+        core_exp_out = s.ffn_c;
+      } else {
+        if (n > 1)
+          HY4_CHECK(hy4_expert_plan(m.core_hot_ids_, slots, s.route_plan, st));
+        const std::int32_t* cplan = n > 1 ? s.route_plan : nullptr;
+        HY4_CHECK(hy4_gemv_experts_mixed(
+            l.hot_gate_exps.type, l.hot_gate_exps.data,
+            ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
+            l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), s.latent, used,
+            m.core_hot_ids_, cplan, m.core_hot_w_, c.swiglu_clamp[il], s.ffn_c,
+            f, c.n_latent, slots, n, st));
+        HY4_CHECK(hy4_gemv_experts(
+            l.hot_down_exps.type, l.hot_down_exps.data, nullptr,
+            ExpertBytes(l.hot_down_exps), s.ffn_c, 1, m.core_hot_ids_, cplan,
+            nullptr, 0.0f, s.ffn_a, c.n_latent, f, slots, n, st));
+      }
+      HY4_CHECK(hy4_sum_slots_masked(core_exp_out, m.core_hot_ids_,
+                                     m.core_hot_moe_, n, used, c.n_latent, st));
     }
 
     // Join Halo's routed output, add R9700's hot-expert output, and project up.
@@ -2542,17 +2584,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                      ex, error);
   }
   if (m.dual_gpu_ && batched && !experts_on_core &&
-      dual_fp32_type(l.gate_exps.type) && dual_fp32_type(l.up_exps.type) &&
-      dual_fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 &&
-      f % 256 == 0) {
-    // Dual-GPU full-WMMA batched prefill:
-    // - R9700 (gfx1201): BF16 WMMA router + FP16 WMMA routed_down -> posted-write
-    //   FP16 latent + ids + route_w to Halo.
-    // - Halo (gfx1151): native hy4_f16_routed WMMA experts -> hy4_sum_slots_half
-    //   -> posted-write FP16 moe_half back to R9700.
-    // - R9700 (CONCURRENT!): native RDNA4 FP16 WMMA ffn_shexp (MatVecPair +
-    //   hy4_swiglu_half + DenseF16).
-    // - R9700: wait on Halo event -> FP16 WMMA routed_up + hy4_add_rms_norm!
+      (is_dual_fp32_exps || is_halotq_exps)) {
+    // Dual-GPU full-WMMA batched prefill (GGUF Q4_K/Q6_K or HaloTQ):
     if (l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
       HY4_CHECK(hy4_gemm_nt_bf16_wmma(
           s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
@@ -2589,7 +2622,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     }
     HY4_CHECK(hipEventRecord(m.ev_to_halo_[ev_slot], st));
 
-    // Launch native gfx1151 WMMA routed experts asynchronously on Strix Halo!
+    // Launch routed experts asynchronously on Strix Halo!
     HY4_CHECK(hipSetDevice(m.halo_dev_));
     hipStream_t hst = m.halo_stream_;
     HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
@@ -2601,15 +2634,27 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hy4_f16_routed_plan_gpu(m.halo_ids_, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, hst));
     auto* hmid = reinterpret_cast<std::uint16_t*>(m.halo_ffn_c_);
-    HY4_CHECK(hy4_f16_routed_mixed(
-        l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
-        l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), halo_lat_half,
-        used, d_rows, d_bounds, d_tiles, max_tiles, m.halo_route_w_,
-        c.swiglu_clamp[il], hmid, f, c.n_latent, hst));
-    HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
-                             ExpertBytes(l.down_exps), hmid, 1, d_rows,
-                             d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
-                             m.halo_ffn_a_, c.n_latent, f, hst));
+    if (is_halotq_exps) {
+      if (!halotq::rocm::HaloTqMoePrefill(
+              l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
+              reinterpret_cast<const __half*>(halo_lat_half), d_rows, d_bounds,
+              d_tiles, max_tiles, m.halo_route_w_, c.swiglu_clamp[il], n, used,
+              m.halo_ffn_a_, m.halo_ffn_c_, m.halo_ffn_a_,
+              m.halo_halotq_scratch_, hst, nullptr)) {
+        (void)hipSetDevice(m.core_dev_);
+        return Fail(error, "hy4: Halo HaloTQ routed prefill failed");
+      }
+    } else {
+      HY4_CHECK(hy4_f16_routed_mixed(
+          l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+          l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), halo_lat_half,
+          used, d_rows, d_bounds, d_tiles, max_tiles, m.halo_route_w_,
+          c.swiglu_clamp[il], hmid, f, c.n_latent, hst));
+      HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
+                               ExpertBytes(l.down_exps), hmid, 1, d_rows,
+                               d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
+                               m.halo_ffn_a_, c.n_latent, f, hst));
+    }
     auto* halo_moe_half = reinterpret_cast<std::uint16_t*>(m.halo_moe_);
     auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
     if (use_hot) {
@@ -2626,7 +2671,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
         hst));
     HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
 
-    // Concurrently run ffn_shexp + hot experts on R9700 with RDNA4 FP16 WMMA!
+    // Concurrently run ffn_shexp + hot experts on R9700!
     HY4_CHECK(hipSetDevice(m.core_dev_));
     if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
                     c.n_embd, n, ex, error, cur_half))
@@ -2648,16 +2693,28 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
           hy4_f16_routed_max_tiles(slots, hot_k);
       HY4_CHECK(hy4_f16_routed_plan_gpu(m.core_hot_ids_, slots, hot_k, c_rows,
                                         c_bounds, c_tiles, c_max_tiles, st));
-      HY4_CHECK(hy4_f16_routed_mixed(
-          l.hot_gate_exps.type, l.hot_gate_exps.data,
-          ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
-          l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), latent_half, used,
-          c_rows, c_bounds, c_tiles, c_max_tiles, m.core_hot_w_,
-          c.swiglu_clamp[il], ffn_half, f, c.n_latent, st));
-      HY4_CHECK(hy4_f16_routed(l.hot_down_exps.type, l.hot_down_exps.data,
-                               nullptr, ExpertBytes(l.hot_down_exps), ffn_half,
-                               1, c_rows, c_bounds, c_tiles, c_max_tiles,
-                               nullptr, 0.0f, s.ffn_a, c.n_latent, f, st));
+      if (is_halotq_exps) {
+        if (!halotq::rocm::HaloTqMoePrefill(
+                l.hot_gate_exps.halotq, l.hot_up_exps.halotq,
+                l.hot_down_exps.halotq,
+                reinterpret_cast<const __half*>(latent_half), c_rows, c_bounds,
+                c_tiles, c_max_tiles, m.core_hot_w_, c.swiglu_clamp[il], n,
+                used, s.ffn_a, s.ffn_c, s.ffn_a, *ex.halotq_scratch, st,
+                nullptr))
+          return Fail(error, "hy4: core HaloTQ hot prefill failed");
+      } else {
+        HY4_CHECK(hy4_f16_routed_mixed(
+            l.hot_gate_exps.type, l.hot_gate_exps.data,
+            ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
+            l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), latent_half, used,
+            c_rows, c_bounds, c_tiles, c_max_tiles, m.core_hot_w_,
+            c.swiglu_clamp[il], ffn_half, f, c.n_latent, st));
+        HY4_CHECK(hy4_f16_routed(l.hot_down_exps.type, l.hot_down_exps.data,
+                                 nullptr, ExpertBytes(l.hot_down_exps),
+                                 ffn_half, 1, c_rows, c_bounds, c_tiles,
+                                 c_max_tiles, nullptr, 0.0f, s.ffn_a,
+                                 c.n_latent, f, st));
+      }
       HY4_CHECK(hy4_sum_slots_masked_half(s.ffn_a, m.core_hot_ids_,
                                           hot_moe_half, n, used, c.n_latent,
                                           st));

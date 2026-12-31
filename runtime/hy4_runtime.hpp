@@ -260,8 +260,10 @@ private:
   float* halo_route_w_ = nullptr;
   std::int32_t* halo_route_plan_ = nullptr;
   float* halo_ffn_a_ = nullptr;
+  float* halo_ffn_b_ = nullptr;
   float* halo_ffn_c_ = nullptr;
   float* halo_moe_ = nullptr;
+  halotq::rocm::HaloTqScratch halo_halotq_scratch_{};
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
