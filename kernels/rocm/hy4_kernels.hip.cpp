@@ -2216,6 +2216,153 @@ __global__ void __launch_bounds__(kBlock)
   }
 }
 
+// RDNA 4 (gfx1201) BF16 WMMA IndexerScore: 4 waves x 16 groups = 64 groups and
+// 16 query tokens per block. BF16 preserves the full FP32 exponent range so
+// unnormalized indexer dots never overflow while cutting scalar FP32 FMA work
+// to gfx12 16x16x16 WMMA instructions.
+constexpr uint32_t kIdxWmmaTok = 16;
+constexpr uint32_t kIdxWmmaWaves = 4;
+constexpr uint32_t kIdxWmmaGrp = 16 * kIdxWmmaWaves;  // 64
+constexpr uint32_t kIdxWmmaPitch = kIdxDim + 8;      // 136 (16B aligned, low bank conflict)
+
+__device__ __forceinline__ __bf16 IdxF32ToBf16(float x) {
+  return static_cast<__bf16>(x);
+}
+
+__global__ void __launch_bounds__(32 * kIdxWmmaWaves)
+    IndexerScoreWmmaGfx12(const float* __restrict__ q,
+                          const float* __restrict__ w,
+                          const float* __restrict__ pooled,
+                          const int32_t* __restrict__ n_pool,
+                          uint32_t n_pool_max, float* __restrict__ score,
+                          uint32_t n, uint32_t heads) {
+#if defined(__GFX12__)
+  using Bf16Vec8 = __attribute__((ext_vector_type(8))) __bf16;
+  using Float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+  __shared__ __align__(16) __bf16 s_k[kIdxWmmaGrp * kIdxWmmaPitch];
+  __shared__ __align__(16) __bf16 s_q[kIdxWmmaTok * kIdxWmmaPitch];
+  __shared__ float ws[kIdxWmmaTok * kIdxMaxHeads];
+  __shared__ int32_t np[kIdxWmmaTok];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5u;
+  const uint32_t half = lane >> 4u;
+  const uint32_t l16 = lane & 15u;
+
+  const uint32_t g0 = blockIdx.x * kIdxWmmaGrp;
+  const uint32_t t0 = blockIdx.y * kIdxWmmaTok;
+  const uint32_t nt = min(kIdxWmmaTok, n - t0);
+
+  // Load token weights and visible pool counts once.
+  for (uint32_t i = tid; i < kIdxWmmaTok * heads; i += blockDim.x) {
+    const uint32_t tt = i / heads;
+    const uint32_t hh = i % heads;
+    ws[tt * kIdxMaxHeads + hh] =
+        (tt < nt) ? w[(uint64_t)(t0 + tt) * heads + hh] : 0.0f;
+  }
+  if (tid < kIdxWmmaTok)
+    np[tid] = (tid < nt) ? n_pool[t0 + tid] : 0;
+
+  // Load pooled keys [64][128] FP32 -> BF16 into LDS once and reuse across
+  // all 16 tokens x 16 heads.
+  for (uint32_t i = tid; i < kIdxWmmaGrp * (kIdxDim / 4); i += blockDim.x) {
+    const uint32_t rg = i / (kIdxDim / 4);
+    const uint32_t c4 = (i % (kIdxDim / 4)) * 4u;
+    const uint32_t g = g0 + rg;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (g < n_pool_max)
+      v = *reinterpret_cast<const float4*>(pooled + (uint64_t)g * kIdxDim + c4);
+    __bf16* dst = s_k + rg * kIdxWmmaPitch + c4;
+    dst[0] = IdxF32ToBf16(v.x);
+    dst[1] = IdxF32ToBf16(v.y);
+    dst[2] = IdxF32ToBf16(v.z);
+    dst[3] = IdxF32ToBf16(v.w);
+  }
+  __syncthreads();
+
+  Float8 total = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint32_t h = 0; h < heads; ++h) {
+    // Load q[t0..t0+15][h][0..127] FP32 -> BF16 into LDS.
+    for (uint32_t i = tid; i < kIdxWmmaTok * (kIdxDim / 4); i += blockDim.x) {
+      const uint32_t tt = i / (kIdxDim / 4);
+      const uint32_t c4 = (i % (kIdxDim / 4)) * 4u;
+      float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (tt < nt) {
+        v = *reinterpret_cast<const float4*>(
+            q + ((uint64_t)(t0 + tt) * heads + h) * kIdxDim + c4);
+      }
+      __bf16* dst = s_q + tt * kIdxWmmaPitch + c4;
+      dst[0] = IdxF32ToBf16(v.x);
+      dst[1] = IdxF32ToBf16(v.y);
+      dst[2] = IdxF32ToBf16(v.z);
+      dst[3] = IdxF32ToBf16(v.w);
+    }
+    __syncthreads();
+
+    Float8 dot = {0, 0, 0, 0, 0, 0, 0, 0};
+    const __bf16* qp = s_q + l16 * kIdxWmmaPitch;
+    const __bf16* kp = s_k + (wave * 16u + l16) * kIdxWmmaPitch;
+#pragma unroll
+    for (uint32_t ks = 0; ks < kIdxDim / 16u; ++ks) {
+      const uint32_t kk = ks * 16u + half * 8u;
+      const Bf16Vec8 a = *reinterpret_cast<const Bf16Vec8*>(qp + kk);
+      const Bf16Vec8 b = *reinterpret_cast<const Bf16Vec8*>(kp + kk);
+      dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, dot);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+      const uint32_t tt = 8u * half + i;
+      total[i] += fmaxf(dot[i], 0.0f) * ws[tt * kIdxMaxHeads + h];
+    }
+    __syncthreads();
+  }
+
+  const uint32_t g = g0 + wave * 16u + l16;
+  if (g >= n_pool_max)
+    return;
+#pragma unroll
+  for (uint32_t i = 0; i < 8u; ++i) {
+    const uint32_t tt = 8u * half + i;
+    if (tt < nt) {
+      score[(uint64_t)(t0 + tt) * n_pool_max + g] =
+          ((int32_t)g < np[tt]) ? total[i] : -INFINITY;
+    }
+  }
+#else
+  (void)q;
+  (void)w;
+  (void)pooled;
+  (void)n_pool;
+  (void)n_pool_max;
+  (void)score;
+  (void)n;
+  (void)heads;
+#endif
+}
+
+static bool IsGfx12Device() {
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16)
+    return false;
+  static int cache[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
+                          -1, -1, -1, -1, -1, -1, -1, -1};
+  if (cache[dev] < 0) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+      const char* arch = prop.gcnArchName;
+      cache[dev] = (arch && arch[0] == 'g' && arch[1] == 'f' &&
+                    arch[2] == 'x' && arch[3] == '1' && arch[4] == '2')
+                       ? 1
+                       : 0;
+    } else {
+      cache[dev] = 0;
+    }
+  }
+  return cache[dev] == 1;
+}
+
 // One block per token: k rounds of block argmax over the visible groups
 // (kept for k > kSelMax; KpoolSelectSort gives the same selection).
 __global__ void KpoolSelect(float* score, const int32_t* n_pool, uint32_t n_pool_max, const int32_t* pos,
@@ -4881,6 +5028,14 @@ int hy4_indexer_score(const float* q, const float* w, const float* pooled, const
                       hipStream_t stream) {
   if (n == 0 || n_pool_max == 0) return 0;
   if (dim == kIdxDim && heads <= kIdxMaxHeads) {
+    if (n >= 4 && IsGfx12Device()) {
+      const uint32_t gblocks = (n_pool_max + kIdxWmmaGrp - 1) / kIdxWmmaGrp;
+      const uint32_t tblocks = (n + kIdxWmmaTok - 1) / kIdxWmmaTok;
+      IndexerScoreWmmaGfx12<<<dim3(gblocks, tblocks), 32 * kIdxWmmaWaves, 0,
+                              stream>>>(q, w, pooled, n_pool, n_pool_max, score,
+                                        n, heads);
+      return Status();
+    }
     // Four tokens per block share their group rows' loads; with few blocks
     // of groups (short contexts, verify passes) a token per block spreads
     // the work.
