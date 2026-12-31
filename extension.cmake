@@ -48,6 +48,7 @@ if(ENGINE_ENABLE_HIP)
   set_target_properties(gufo_hy4flash_mmq PROPERTIES
     HIP_STANDARD 17
     HIP_STANDARD_REQUIRED ON
+    HIP_ARCHITECTURES "gfx1151;gfx1201"
     POSITION_INDEPENDENT_CODE ON)
   target_compile_definitions(gufo_hy4flash_mmq PRIVATE
     GGML_USE_HIP
@@ -58,6 +59,24 @@ if(ENGINE_ENABLE_HIP)
     -Wno-unused-command-line-argument)
   target_include_directories(gufo_hy4flash_mmq SYSTEM PUBLIC ${HY4FLASH_MMQ_DIR})
   target_link_libraries(gufo_hy4flash_mmq PUBLIC hip::host roc::hipblas)
+  # RDNA3-only (gfx1151) WMMA/inline-asm kernels live in a separate static target
+  # so the core HIP kernels can compile fat binaries for both gfx1151 and gfx1201.
+  set(HY4FLASH_GFX11_SOURCES
+    ${GUFO_EXTENSION_BUILD_ROOT}/exl3/rocm/exl3.hip.cpp
+    ${GUFO_EXTENSION_BUILD_ROOT}/halotq/rocm/halotq.hip.cpp
+    ${HY4FLASH_ROCM_DIR}/hy4_vision.hip.cpp)
+  add_library(gufo_hy4flash_gfx11 STATIC ${HY4FLASH_GFX11_SOURCES})
+  set_source_files_properties(${HY4FLASH_GFX11_SOURCES} PROPERTIES LANGUAGE HIP)
+  set_target_properties(gufo_hy4flash_gfx11 PROPERTIES
+    HIP_STANDARD 20
+    HIP_STANDARD_REQUIRED ON
+    HIP_ARCHITECTURES "gfx1151"
+    POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(gufo_hy4flash_gfx11 PRIVATE
+    -O3 -Wno-unused-command-line-argument)
+  target_include_directories(gufo_hy4flash_gfx11 PRIVATE
+    "${GUFO_EXTENSION_BUILD_ROOT}")
+  target_link_libraries(gufo_hy4flash_gfx11 PUBLIC hip::host)
 endif()
 
 # Device side: model loading, evaluation and kernels.
@@ -74,6 +93,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_hy4flash
     gufo_hy4flash_mmq
+    gufo_hy4flash_gfx11
     gufo_ext_runtime
     gufo_ext_core
     gufo_ext_hip
@@ -84,15 +104,14 @@ gufo_extension_target(
 if(TARGET gufo_hy4flash_hip)
   gufo_extension_hip_sources(gufo_hy4flash_hip
     SOURCES
-      exl3/rocm/exl3.hip.cpp
-      halotq/rocm/halotq.hip.cpp
       kernels/rocm/hy4_f16_mm.hip.cpp
       kernels/rocm/hy4_gemv.hip.cpp
       kernels/rocm/hy4_kernels.hip.cpp
       kernels/rocm/hy4_head_screen.hip.cpp
       kernels/rocm/hy4_q4k_quant.hip.cpp
-      kernels/rocm/hy4_vision.hip.cpp
   )
+  set_target_properties(gufo_hy4flash_hip PROPERTIES
+    HIP_ARCHITECTURES "gfx1151;gfx1201")
   target_compile_options(gufo_hy4flash_hip PRIVATE
     -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
   target_include_directories(gufo_hy4flash_hip PUBLIC
