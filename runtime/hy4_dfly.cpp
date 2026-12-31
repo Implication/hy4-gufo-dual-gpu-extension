@@ -290,6 +290,7 @@ Drafter::~Drafter() {
 }
 
 std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, std::string* error) {
+  if (target.dual_gpu()) (void)hipSetDevice(target.core_dev());
   const Config& c = target.config();
   if (c.n_embd != kHidden || c.kv_lora != kKvLora || c.n_rot != kRope || c.head_k != kHeadK) {
     Fail(error, "hy4 dfly: the drafter does not match the target's dimensions");
@@ -750,6 +751,7 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
 }
 
 bool Drafter::AddTable() {
+  if (target_.dual_gpu()) (void)hipSetDevice(target_.core_dev());
   Table table;
   if (!DeviceAlloc(reinterpret_cast<std::uint8_t**>(&table.rows),
                    table_capacity_ * row_bytes_, &allocations_) ||
@@ -862,6 +864,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   const auto ns = static_cast<std::uint32_t>(sessions.size());
   if (ns == 0)
     return true;
+  if (target_.dual_gpu()) (void)hipSetDevice(target_.core_dev());
   if (ns > kMaxSessions || anchors.size() != ns || counts.size() != ns ||
       drafts.size() != ns || (!forced.empty() && forced.size() != ns) ||
       (!noise.empty() && noise.size() != ns))

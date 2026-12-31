@@ -69,6 +69,9 @@ struct Layer {
   // MoE.
   Tensor gate_inp, exp_bias, routed_down, routed_up, gate_exps, up_exps, down_exps, gate_shexp,
       up_shexp, down_shexp;
+  // Intra-layer hot-expert cache on core_dev_ (dual-GPU mode).
+  Tensor hot_gate_exps, hot_up_exps, hot_down_exps;
+  std::int32_t* hot_map = nullptr;  // [n_expert]: global id -> 0..K-1 or -1
   // wk_b split for prefill passes: values as binary16 bits, block scales.
   const std::uint16_t* wk_b_q = nullptr;
   const float* wk_b_d = nullptr;
@@ -154,6 +157,9 @@ public:
   [[nodiscard]] const Config& config() const { return config_; }
   [[nodiscard]] const Weights& weights() const { return weights_; }
   [[nodiscard]] hipStream_t stream() const { return stream_; }
+  [[nodiscard]] bool dual_gpu() const { return dual_gpu_; }
+  [[nodiscard]] int core_dev() const { return core_dev_; }
+  [[nodiscard]] int halo_dev() const { return halo_dev_; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
   /// SHA-256 hex identity of an EXL3 pack (empty for GGUF models).
   [[nodiscard]] std::string Exl3Identity() const;
@@ -231,6 +237,31 @@ private:
   hipStream_t side_stream_ = nullptr;
   hipEvent_t side_start_ = nullptr;
   hipEvent_t side_done_ = nullptr;
+  // Dual-GPU mode (HY4_DUAL_GPU=1): Core + KV + Drafter on discrete core_dev_
+  // (e.g. R9700 gfx1201), routed MoE experts on integrated halo_dev_ (gfx1151).
+  bool dual_gpu_ = false;
+  int core_dev_ = 0;
+  int halo_dev_ = 0;
+  hipStream_t halo_stream_ = nullptr;
+  static constexpr std::uint32_t kDualEventSlots = 64;
+  std::array<hipEvent_t, kDualEventSlots> ev_to_halo_{};
+  std::array<hipEvent_t, kDualEventSlots> ev_to_core_{};
+  std::vector<void*> halo_allocations_;
+  std::vector<bool> layer_experts_on_core_;
+  std::uint32_t halo_max_tiles_ = 0;
+  std::uint32_t hot_experts_per_layer_ = 0;
+  std::int32_t* core_hot_ids_ = nullptr;
+  float* core_hot_w_ = nullptr;
+  float* core_hot_moe_ = nullptr;
+  std::uint32_t* route_counts_ = nullptr;  // [n_layer][n_expert] when profiling
+  std::string hot_profile_out_;
+  float* halo_latent_ = nullptr;
+  std::int32_t* halo_ids_ = nullptr;
+  float* halo_route_w_ = nullptr;
+  std::int32_t* halo_route_plan_ = nullptr;
+  float* halo_ffn_a_ = nullptr;
+  float* halo_ffn_c_ = nullptr;
+  float* halo_moe_ = nullptr;
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch

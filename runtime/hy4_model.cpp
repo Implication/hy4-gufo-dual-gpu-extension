@@ -8,8 +8,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include <type_traits>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
@@ -42,6 +47,60 @@ inline std::uint64_t FastMod64(std::uint64_t x, std::uint32_t d,
 }  // namespace
 
 Model::~Model() {
+  if (dual_gpu_ && route_counts_ && !hot_profile_out_.empty()) {
+    (void)hipSetDevice(core_dev_);
+    (void)hipStreamSynchronize(stream_);
+    const std::size_t total =
+        std::size_t{config_.n_layer} * std::max<std::uint32_t>(1, config_.n_expert);
+    std::vector<std::uint32_t> counts(total, 0);
+    if (hipMemcpy(counts.data(), route_counts_, total * sizeof(std::uint32_t),
+                  hipMemcpyDeviceToHost) == hipSuccess) {
+      std::ofstream out(hot_profile_out_);
+      if (out) {
+        for (std::uint32_t il = 0; il < config_.n_layer; ++il) {
+          std::vector<std::uint32_t> ord(config_.n_expert);
+          std::iota(ord.begin(), ord.end(), 0);
+          const std::uint32_t* row =
+              counts.data() + std::size_t{il} * config_.n_expert;
+          std::sort(ord.begin(), ord.end(),
+                    [&](std::uint32_t a, std::uint32_t b) {
+                      return row[a] > row[b];
+                    });
+          for (std::uint32_t k = 0; k < config_.n_expert; ++k) {
+            if (k) out << ' ';
+            out << ord[k] << ':' << row[ord[k]];
+          }
+          out << '\n';
+        }
+        std::fprintf(stderr, "hy4: wrote routing profile to %s\n",
+                     hot_profile_out_.c_str());
+      }
+    }
+  }
+  if (dual_gpu_) {
+    (void)hipSetDevice(halo_dev_);
+    if (halo_stream_)
+      (void)hipStreamSynchronize(halo_stream_);
+    for (hipEvent_t& e : ev_to_core_) {
+      if (e) {
+        (void)hipEventDestroy(e);
+        e = nullptr;
+      }
+    }
+    if (halo_stream_) {
+      (void)hipStreamDestroy(halo_stream_);
+      halo_stream_ = nullptr;
+    }
+    for (void* p : halo_allocations_) (void)hipFree(p);
+    halo_allocations_.clear();
+    (void)hipSetDevice(core_dev_);
+    for (hipEvent_t& e : ev_to_halo_) {
+      if (e) {
+        (void)hipEventDestroy(e);
+        e = nullptr;
+      }
+    }
+  }
   if (side_stream_)
     (void)hipStreamSynchronize(side_stream_);
   if (blas_) (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
@@ -148,15 +207,105 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     }
   }
 
+  // Optional Dual-GPU mode: Core + KV + Drafter on discrete eGPU (core_dev_),
+  // routed MoE experts on integrated Strix Halo (halo_dev_).
+  const char* dual_env = std::getenv("HY4_DUAL_GPU");
+  if (dual_env && std::string_view(dual_env) == "1") {
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) == hipSuccess && ndev >= 2) {
+      int found_halo = -1;
+      int found_core = -1;
+      for (int d = 0; d < ndev; ++d) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, d) != hipSuccess) continue;
+        if (prop.integrated != 0 && found_halo < 0) found_halo = d;
+        if (prop.integrated == 0 && found_core < 0) found_core = d;
+      }
+      if (found_halo >= 0 && found_core >= 0) {
+        m->dual_gpu_ = true;
+        m->halo_dev_ = found_halo;
+        m->core_dev_ = found_core;
+        std::uint32_t prefill_chunk = 2048;
+        if (const char* ce = std::getenv("HY4_DUAL_PREFILL_CHUNK")) {
+          const int v = std::atoi(ce);
+          if (v >= static_cast<int>(kVecMax) && v <= 4096)
+            prefill_chunk = static_cast<std::uint32_t>(v);
+        }
+        m->max_chunk_ = prefill_chunk;
+        std::uint32_t core_exp_layers = 0;
+        if (const char* le = std::getenv("HY4_DUAL_CORE_EXPERT_LAYERS")) {
+          const int v = std::atoi(le);
+          if (v >= 0 && v <= 64) core_exp_layers = static_cast<std::uint32_t>(v);
+        }
+        std::uint32_t hot_k = 80;
+        if (const char* he = std::getenv("HY4_DUAL_HOT_EXPERTS")) {
+          const int v = std::atoi(he);
+          if (v >= 0 && v <= static_cast<int>(c.n_expert))
+            hot_k = static_cast<std::uint32_t>(v);
+        }
+        m->hot_experts_per_layer_ = hot_k;
+        if (const char* po = std::getenv("HY4_DUAL_HOT_PROFILE_OUT")) {
+          if (po[0] != '\0') m->hot_profile_out_ = po;
+        }
+        m->layer_experts_on_core_.assign(c.n_layer, false);
+        for (std::uint32_t il = c.n_dense_lead;
+             il < c.n_layer && (il - c.n_dense_lead) < core_exp_layers; ++il) {
+          m->layer_experts_on_core_[il] = true;
+        }
+        int can_c2h = 0, can_h2c = 0;
+        (void)hipDeviceCanAccessPeer(&can_c2h, found_core, found_halo);
+        (void)hipDeviceCanAccessPeer(&can_h2c, found_halo, found_core);
+        (void)hipSetDevice(found_core);
+        hipError_t e1 = hipDeviceEnablePeerAccess(found_halo, 0);
+        if (e1 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+        (void)hipSetDevice(found_halo);
+        hipError_t e2 = hipDeviceEnablePeerAccess(found_core, 0);
+        if (e2 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+        std::fprintf(stderr,
+                     "hy4: DUAL-GPU enabled (core_dev=%d, halo_dev=%d, "
+                     "peer=%d/%d, max_chunk=%u, core_expert_layers=%u, "
+                     "hot_experts=%u)\n",
+                     found_core, found_halo, can_c2h, can_h2c, m->max_chunk_,
+                     core_exp_layers, hot_k);
+      }
+    }
+  }
+
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->core_dev_);
+  }
   if (hipStreamCreateWithFlags(&m->stream_, hipStreamNonBlocking) != hipSuccess) {
     *error = "hipStreamCreate failed";
     return nullptr;
   }
 
+  auto is_halo_expert = [&](std::string_view name) -> bool {
+    if (!m->dual_gpu_) return false;
+    if (!(name.ends_with(".ffn_gate_exps.weight") ||
+          name.ends_with(".ffn_up_exps.weight") ||
+          name.ends_with(".ffn_down_exps.weight")))
+      return false;
+    // Parse "blk.<il>." prefix to check if this layer's experts stay on core_dev_.
+    if (name.starts_with("blk.")) {
+      const std::size_t dot = name.find('.', 4);
+      if (dot != std::string_view::npos) {
+        std::uint32_t il = 0;
+        for (std::size_t p = 4; p < dot; ++p) {
+          if (name[p] < '0' || name[p] > '9') return true;
+          il = il * 10 + static_cast<std::uint32_t>(name[p] - '0');
+        }
+        if (il < m->layer_experts_on_core_.size() &&
+            m->layer_experts_on_core_[il])
+          return false;
+      }
+    }
+    return true;
+  };
+
   // Resident upload of every trunk tensor. The Engram table is read from its
   // shard, and a quant's draft layers stay on disk: DFly2 has its own
   // checkpoint, so uploading them would only take memory.
-  std::uint64_t total = 0, draft_bytes = 0;
+  std::uint64_t total = 0, halo_total = 0, core_total = 0, draft_bytes = 0;
   for (const auto& t : r.GetTensors()) {
     if (t.name == kEngramTable)
       continue;
@@ -165,6 +314,10 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       continue;
     }
     total += t.size_bytes;
+    if (is_halo_expert(t.name))
+      halo_total += t.size_bytes;
+    else
+      core_total += t.size_bytes;
   }
   if (draft_bytes != 0) {
     std::fprintf(stderr,
@@ -172,11 +325,47 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
                  c.n_nextn, c.n_nextn == 1 ? "" : "s",
                  c.n_nextn == 1 ? "s" : "", draft_bytes / 1073741824.0);
   }
-  gufo::hip::WeightAllocator alloc(total);
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->halo_dev_);
+  }
+  gufo::hip::WeightAllocator alloc(m->dual_gpu_ ? halo_total : total);
   auto upload = gufo::hip::WeightUpload::Create(r.GetMappedRegions(), error);
   if (!upload) return nullptr;
-  std::fprintf(stderr, "hy4: uploading %.2f GiB of weights (%s)\n", total / 1073741824.0,
-               alloc.placement() == gufo::hip::Placement::kMalloc ? "device heap" : "managed");
+  if (m->dual_gpu_) {
+    std::fprintf(stderr,
+                 "hy4: dual-gpu uploading %.2f GiB experts to halo_dev=%d (%s) "
+                 "+ %.2f GiB core to core_dev=%d\n",
+                 halo_total / 1073741824.0, m->halo_dev_,
+                 alloc.placement() == gufo::hip::Placement::kMalloc
+                     ? "device heap"
+                     : "managed",
+                 core_total / 1073741824.0, m->core_dev_);
+  } else {
+    std::fprintf(stderr, "hy4: uploading %.2f GiB of weights (%s)\n",
+                 total / 1073741824.0,
+                 alloc.placement() == gufo::hip::Placement::kMalloc
+                     ? "device heap"
+                     : "managed");
+  }
+
+  // Pinned host staging buffer for fast USB4 DMA upload to core_dev_ (avoids
+  // 4KB page-faulting mmap copies over USB4).
+  constexpr std::size_t kCoreStageBytes = 64ULL << 20;
+  void* core_stage = nullptr;
+  struct FreeCoreStage {
+    void*& p;
+    ~FreeCoreStage() {
+      if (p) (void)hipHostFree(p);
+    }
+  } free_core_stage{core_stage};
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->core_dev_);
+    if (hipHostMalloc(&core_stage, kCoreStageBytes, hipHostMallocDefault) !=
+        hipSuccess) {
+      core_stage = nullptr;
+    }
+    (void)hipSetDevice(m->halo_dev_);
+  }
 
   auto get = [&](const std::string& name, bool required, Tensor* out) -> bool {
     const auto* t = r.FindTensor(name);
@@ -184,12 +373,55 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       if (required) *error = "missing tensor " + name;
       return !required;
     }
+    if (m->dual_gpu_ && !is_halo_expert(name)) {
+      if (hipSetDevice(m->core_dev_) != hipSuccess) {
+        *error = "hipSetDevice(core_dev) failed for " + name;
+        return false;
+      }
+      void* dev = nullptr;
+      if (hipMalloc(&dev, t->size_bytes) != hipSuccess) {
+        *error = "core_dev out of memory for " + name;
+        return false;
+      }
+      m->allocations_.push_back(dev);
+      if (core_stage) {
+        const auto* src = static_cast<const std::uint8_t*>(t->data);
+        auto* dst = static_cast<std::uint8_t*>(dev);
+        std::size_t off = 0;
+        while (off < t->size_bytes) {
+          const std::size_t chunk =
+              std::min<std::size_t>(kCoreStageBytes, t->size_bytes - off);
+          std::memcpy(core_stage, src + off, chunk);
+          if (hipMemcpy(dst + off, core_stage, chunk, hipMemcpyHostToDevice) !=
+              hipSuccess) {
+            *error = "core_dev staged hipMemcpy failed for " + name;
+            return false;
+          }
+          off += chunk;
+        }
+      } else if (hipMemcpy(dev, t->data, t->size_bytes,
+                           hipMemcpyHostToDevice) != hipSuccess) {
+        *error = "core_dev hipMemcpy failed for " + name;
+        return false;
+      }
+      m->resident_bytes_ += t->size_bytes;
+      out->data = dev;
+      out->type = static_cast<int>(t->type);
+      out->dims = t->dimensions;
+      return true;
+    }
+    if (m->dual_gpu_) {
+      (void)hipSetDevice(m->halo_dev_);
+    }
     void* dev = nullptr;
     if (alloc.Allocate(&dev, t->size_bytes) != hipSuccess) {
       *error = "out of memory for " + name;
       return false;
     }
-    m->allocations_.push_back(dev);
+    if (m->dual_gpu_)
+      m->halo_allocations_.push_back(dev);
+    else
+      m->allocations_.push_back(dev);
     if (!upload->CopyMapped(t->data, t->size_bytes, dev, error)) return false;
     m->resident_bytes_ += t->size_bytes;
     out->data = dev;
@@ -262,6 +494,9 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     }
   }
   std::string finish_error;
+  if (m->dual_gpu_) {
+    (void)hipSetDevice(m->halo_dev_);
+  }
   const bool finished = upload->Finish(&finish_error);
   if (!ok) return nullptr;
   if (!finished) {
@@ -272,6 +507,197 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     if (l.engram_gate && l.engram_gate.type != 0) {
       *error = "quantized engram_gate is not supported";
       return nullptr;
+    }
+  }
+  if (m->dual_gpu_) {
+    // Allocate Halo MoE decode scratch + stream + cross-GPU event ring pools.
+    (void)hipSetDevice(m->halo_dev_);
+    if (hipStreamCreateWithFlags(&m->halo_stream_, hipStreamNonBlocking) !=
+        hipSuccess) {
+      *error = "hy4: halo_stream creation failed";
+      return nullptr;
+    }
+    for (hipEvent_t& e : m->ev_to_core_) {
+      if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
+        *error = "hy4: ev_to_core creation failed";
+        return nullptr;
+      }
+    }
+    auto halo_alloc = [&](auto** ptr, std::size_t count) -> bool {
+      using T = std::remove_pointer_t<std::remove_reference_t<decltype(*ptr)>>;
+      const std::size_t bytes = std::max<std::size_t>(count, 1) * sizeof(T);
+      void* v = nullptr;
+      if (hipMalloc(&v, bytes) != hipSuccess || hipMemset(v, 0, bytes) != hipSuccess)
+        return false;
+      m->halo_allocations_.push_back(v);
+      *ptr = static_cast<T*>(v);
+      return true;
+    };
+    const std::size_t max_n = std::max<std::size_t>(kVecMax, m->max_chunk_);
+    const std::size_t slots = max_n * std::max<std::size_t>(1, c.n_expert_used);
+    m->halo_max_tiles_ =
+        hy4_f16_routed_max_tiles(static_cast<std::uint32_t>(slots), c.n_expert);
+    const std::size_t plan_ints = std::max<std::size_t>(
+        hy4_expert_plan_ints(),
+        slots + (c.n_expert + 1) + m->halo_max_tiles_);
+    const std::size_t ffn_a_elems =
+        slots * std::max<std::size_t>(c.n_ff_exp, c.n_latent);
+    const std::size_t ffn_c_elems = slots * c.n_ff_exp;
+    if (!halo_alloc(&m->halo_latent_, max_n * c.n_latent) ||
+        !halo_alloc(&m->halo_ids_, slots) ||
+        !halo_alloc(&m->halo_route_w_, slots) ||
+        !halo_alloc(&m->halo_route_plan_, plan_ints) ||
+        !halo_alloc(&m->halo_ffn_a_, ffn_a_elems) ||
+        !halo_alloc(&m->halo_ffn_c_, ffn_c_elems) ||
+        !halo_alloc(&m->halo_moe_, max_n * c.n_latent) ||
+        hipDeviceSynchronize() != hipSuccess) {
+      *error = "hy4: halo MoE scratch allocation failed";
+      return nullptr;
+    }
+    (void)hipSetDevice(m->core_dev_);
+    for (hipEvent_t& e : m->ev_to_halo_) {
+      if (e) {
+        (void)hipEventDestroy(e);
+        e = nullptr;
+      }
+      if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
+        *error = "hy4: ev_to_halo creation failed";
+        return nullptr;
+      }
+    }
+    // Intra-layer hot-expert cache on core_dev_ (R9700).
+    if (m->hot_experts_per_layer_ > 0 && c.n_expert > 0) {
+      const std::uint32_t K =
+          std::min(m->hot_experts_per_layer_, c.n_expert);
+      // Load optional calibrated hot-expert profile (one line per layer: "id:cnt ...").
+      std::vector<std::vector<std::uint32_t>> hot_ids(c.n_layer);
+      if (const char* pf = std::getenv("HY4_DUAL_HOT_PROFILE")) {
+        std::ifstream in(pf);
+        std::string line;
+        std::uint32_t il = 0;
+        while (il < c.n_layer && std::getline(in, line)) {
+          std::istringstream iss(line);
+          std::string tok;
+          while (hot_ids[il].size() < K && (iss >> tok)) {
+            const std::size_t col = tok.find(':');
+            const std::uint32_t id = static_cast<std::uint32_t>(
+                std::strtoul(tok.substr(0, col).c_str(), nullptr, 10));
+            if (id < c.n_expert) hot_ids[il].push_back(id);
+          }
+          ++il;
+        }
+        std::fprintf(stderr, "hy4: loaded hot-expert profile from %s\n", pf);
+      }
+      auto core_alloc = [&](auto** ptr, std::size_t count) -> bool {
+        using T = std::remove_pointer_t<std::remove_reference_t<decltype(*ptr)>>;
+        const std::size_t bytes = std::max<std::size_t>(count, 1) * sizeof(T);
+        void* v = nullptr;
+        if (hipMalloc(&v, bytes) != hipSuccess ||
+            hipMemset(v, 0, bytes) != hipSuccess)
+          return false;
+        m->allocations_.push_back(v);
+        *ptr = static_cast<T*>(v);
+        return true;
+      };
+      if (!core_alloc(&m->core_hot_ids_, slots) ||
+          !core_alloc(&m->core_hot_w_, slots) ||
+          !core_alloc(&m->core_hot_moe_, max_n * c.n_latent)) {
+        *error = "hy4: core hot-expert scratch allocation failed";
+        return nullptr;
+      }
+      if (!m->hot_profile_out_.empty()) {
+        if (!core_alloc(&m->route_counts_,
+                        std::size_t{c.n_layer} * c.n_expert)) {
+          *error = "hy4: route_counts allocation failed";
+          return nullptr;
+        }
+      }
+      auto upload_hot_tensor = [&](const std::string& name,
+                                   const std::vector<std::uint32_t>& ids,
+                                   Tensor* out) -> bool {
+        const auto* t = r.FindTensor(name);
+        if (!t || t->dimensions.size() < 3 || t->dimensions[2] < c.n_expert)
+          return false;
+        const std::size_t exp_bytes = t->size_bytes / t->dimensions[2];
+        const std::size_t hot_bytes = exp_bytes * ids.size();
+        void* dev = nullptr;
+        if (hipMalloc(&dev, hot_bytes) != hipSuccess) return false;
+        m->allocations_.push_back(dev);
+        const auto* src_base = static_cast<const std::uint8_t*>(t->data);
+        auto* dst_base = static_cast<std::uint8_t*>(dev);
+        if (core_stage && exp_bytes <= kCoreStageBytes) {
+          const std::size_t batch = kCoreStageBytes / exp_bytes;
+          std::size_t i = 0;
+          while (i < ids.size()) {
+            const std::size_t take = std::min(batch, ids.size() - i);
+            auto* stg = static_cast<std::uint8_t*>(core_stage);
+            for (std::size_t b = 0; b < take; ++b) {
+              std::memcpy(stg + b * exp_bytes,
+                          src_base + std::size_t{ids[i + b]} * exp_bytes,
+                          exp_bytes);
+            }
+            if (hipMemcpy(dst_base + i * exp_bytes, core_stage,
+                          take * exp_bytes, hipMemcpyHostToDevice) !=
+                hipSuccess)
+              return false;
+            i += take;
+          }
+        } else {
+          for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (hipMemcpy(dst_base + i * exp_bytes,
+                          src_base + std::size_t{ids[i]} * exp_bytes,
+                          exp_bytes, hipMemcpyHostToDevice) != hipSuccess)
+              return false;
+          }
+        }
+        out->data = dev;
+        out->type = static_cast<int>(t->type);
+        out->dims = t->dimensions;
+        out->dims[2] = ids.size();
+        return true;
+      };
+      std::uint64_t hot_total_bytes = 0;
+      for (std::uint32_t il = c.n_dense_lead; il < c.n_layer; ++il) {
+        if (m->layer_experts_on_core_[il]) continue;
+        auto& ids = hot_ids[il];
+        if (ids.size() < K) {
+          std::vector<bool> used_id(c.n_expert, false);
+          for (std::uint32_t id : ids) used_id[id] = true;
+          for (std::uint32_t e = 0; e < c.n_expert && ids.size() < K; ++e) {
+            if (!used_id[e]) ids.push_back(e);
+          }
+        }
+        std::vector<std::int32_t> hmap(c.n_expert, -1);
+        for (std::uint32_t li = 0; li < ids.size(); ++li) {
+          hmap[ids[li]] = static_cast<std::int32_t>(li);
+        }
+        Layer& l = w.layers[il];
+        if (!core_alloc(&l.hot_map, c.n_expert) ||
+            hipMemcpy(l.hot_map, hmap.data(),
+                      c.n_expert * sizeof(std::int32_t),
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            !upload_hot_tensor(blk(il, "ffn_gate_exps.weight"), ids,
+                               &l.hot_gate_exps) ||
+            !upload_hot_tensor(blk(il, "ffn_up_exps.weight"), ids,
+                               &l.hot_up_exps) ||
+            !upload_hot_tensor(blk(il, "ffn_down_exps.weight"), ids,
+                               &l.hot_down_exps)) {
+          *error = "hy4: hot-expert upload failed at layer " +
+                   std::to_string(il);
+          return nullptr;
+        }
+        const auto* tg = r.FindTensor(blk(il, "ffn_gate_exps.weight"));
+        const auto* tu = r.FindTensor(blk(il, "ffn_up_exps.weight"));
+        const auto* td = r.FindTensor(blk(il, "ffn_down_exps.weight"));
+        if (tg && tu && td) {
+          hot_total_bytes +=
+              (tg->size_bytes + tu->size_bytes + td->size_bytes) * K /
+              c.n_expert;
+        }
+      }
+      std::fprintf(stderr,
+                   "hy4: cached %u hot experts/layer on core_dev=%d (%.2f GiB)\n",
+                   K, m->core_dev_, hot_total_bytes / 1073741824.0);
     }
   }
   if (!m->AllocScratch(error)) return nullptr;

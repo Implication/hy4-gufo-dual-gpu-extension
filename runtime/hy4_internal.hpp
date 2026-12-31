@@ -104,6 +104,7 @@ struct Exec {
   void* gemv_scratch = nullptr;  // the stream's hy4_gemv scratch
   const exl3::rocm::Exl3Scratch* exl3_scratch = nullptr;
   const halotq::rocm::HaloTqScratch* halotq_scratch = nullptr;
+  bool no_f16_wmma = false;  // true on gfx1201: use hy4_mmq_dense_typed instead of gfx11 hy4_f16_dense
 };
 
 /// y[t] = W x[t] for any weight type the model uses (n tokens, W [m][k]):

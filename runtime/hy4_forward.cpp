@@ -45,10 +45,17 @@ bool Fail(std::string* error, const std::string& what) {
 template <typename T>
 bool DeviceAlloc(T** p, std::size_t count, std::vector<void*>* owned) {
   void* v = nullptr;
-  if (gufo::hip::AllocateDevice(&v, std::max<std::size_t>(count, 1) * sizeof(T)) != hipSuccess) return false;
+  const std::size_t bytes = std::max<std::size_t>(count, 1) * sizeof(T);
+  int dev = 0;
+  int integrated = 1;
+  (void)hipGetDevice(&dev);
+  (void)hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev);
+  hipError_t err = integrated == 0 ? hipMalloc(&v, bytes)
+                                   : gufo::hip::AllocateDevice(&v, bytes);
+  if (err != hipSuccess) return false;
   // hipMemset runs on the null stream, which the engine's non-blocking stream
   // does not wait for: finish it before any kernel can touch the buffer.
-  if (hipMemset(v, 0, std::max<std::size_t>(count, 1) * sizeof(T)) != hipSuccess ||
+  if (hipMemset(v, 0, bytes) != hipSuccess ||
       hipDeviceSynchronize() != hipSuccess) {
     (void)hipFree(v);
     return false;
@@ -129,7 +136,7 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
     case HY4_TYPE_Q5_K:
     case HY4_TYPE_Q6_K:
       if (k % 256 == 0) {
-        if (batched && m % 16 == 0) {
+        if (batched && !ex.no_f16_wmma && m % 16 == 0) {
           HY4_CHECK(
               xh ? hy4_f16_dense(w.type, w.data, xh, y, m, n, k, 1,
                                  HY4_F16_X_HALF, stream)
@@ -239,10 +246,10 @@ bool MatVecPair(const Tensor& w1, float* y1, std::uint32_t m1, const Tensor& w2,
                 const std::uint16_t* xh) {
   const bool quantized = w1.type == HY4_TYPE_Q8_0 || w1.type == HY4_TYPE_Q4_K ||
                          w1.type == HY4_TYPE_Q5_K || w1.type == HY4_TYPE_Q6_K;
-  if ((n > Model::kVecMax || ex.prompt) && quantized && w2.type == w1.type &&
-      k % 256 == 0 && m1 % 16 == 0 && m2 % 16 == 0 && w1.dims.size() >= 2 &&
-      w1.dims[0] == k && w1.dims[1] == m1 && w2.dims.size() >= 2 &&
-      w2.dims[0] == k && w2.dims[1] == m2) {
+  if ((n > Model::kVecMax || ex.prompt) && !ex.no_f16_wmma && quantized &&
+      w2.type == w1.type && k % 256 == 0 && m1 % 16 == 0 && m2 % 16 == 0 &&
+      w1.dims.size() >= 2 && w1.dims[0] == k && w1.dims[1] == m1 &&
+      w2.dims.size() >= 2 && w2.dims[0] == k && w2.dims[1] == m2) {
     HY4_CHECK(hy4_f16_dense_pair(w1.type, w1.data, y1, m1, w2.data, y2, m2,
                                  xh ? static_cast<const void*>(xh) : x, n, k,
                                  xh ? HY4_F16_X_HALF : 0, ex.stream));
@@ -512,7 +519,10 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
 }
 
 bool Model::AllocScratch(std::string* error) {
-  if (hy4_mmq_init(0) != 0)
+  if (dual_gpu_) {
+    (void)hipSetDevice(core_dev_);
+  }
+  if (hy4_mmq_init(dual_gpu_ ? core_dev_ : 0) != 0)
     return Fail(error, "hy4: mmq init failed");
   // Prompt passes take the wide scratch; decode passes (up to kVecMax rows)
   // their own, so a decode round can run while a prompt pass is paused
@@ -543,8 +553,14 @@ bool Model::AllocScratch(std::string* error) {
                  resident);
   auto* owned = &allocations_;
   hipblasHandle_t blas = nullptr;
-  if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS || hipblasSetStream(blas, stream_) != HIPBLAS_STATUS_SUCCESS) {
-    return Fail(error, "hy4: hipblas init failed");
+  if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS ||
+      hipblasSetStream(blas, stream_) != HIPBLAS_STATUS_SUCCESS) {
+    if (blas) (void)hipblasDestroy(blas);
+    blas = nullptr;
+    if (!dual_gpu_) {
+      return Fail(error, "hy4: hipblas init failed");
+    }
+    std::fprintf(stderr, "hy4: hipblas skipped on dual-gpu core_dev=%d\n", core_dev_);
   }
   blas_ = blas;
   // Zeroed, as hy4_gemv's split counters must start.
@@ -806,7 +822,7 @@ std::size_t Model::SessionStateBytes(std::uint32_t max_context,
 }
 
 std::size_t Model::DemandMappedBytes(std::uint32_t max_context) const {
-  if (!mem::DemandMapped())
+  if (dual_gpu_ || !mem::DemandMapped())
     return 0;
   return DeclareSessionState(max_context).ContextBytes(mem::StateBytes::kPages);
 }
@@ -816,6 +832,43 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   const Config& c = config_;
   max_context = SessionContext(max_context);
   std::unique_ptr<Session> s(new Session(this, max_context));
+  if (dual_gpu_) {
+    (void)hipSetDevice(core_dev_);
+    const std::uint32_t dk = c.kv_lora + c.n_rot;
+    const std::uint32_t pools = max_context / c.kpool + 1;
+    const std::uint32_t top_pools = c.idx_top_k / c.kpool - 1;
+    s->cache_.assign(c.n_layer, nullptr);
+    s->ring_.assign(c.n_layer, 0);
+    s->idx_rows_.assign(c.n_layer, nullptr);
+    s->idx_pooled_.assign(c.n_layer, nullptr);
+    for (std::uint32_t i = 0; i < c.n_layer; ++i) {
+      s->ring_[i] = KvRing(i, max_context);
+      if (!DeviceAlloc(&s->cache_[i], std::size_t{s->ring_[i]} * dk,
+                       &s->allocations_)) {
+        Fail(error, "hy4: dual-gpu session KV alloc failed");
+        return nullptr;
+      }
+      if (c.has_indexer[i]) {
+        if (!DeviceAlloc(&s->idx_rows_[i],
+                         std::size_t{Model::kIndexerRing} * 2 * c.idx_dim,
+                         &s->allocations_) ||
+            !DeviceAlloc(&s->idx_pooled_[i],
+                         std::size_t{pools} * c.idx_dim, &s->allocations_)) {
+          Fail(error, "hy4: dual-gpu session indexer alloc failed");
+          return nullptr;
+        }
+      }
+    }
+    if (!DeviceAlloc(&s->score_, std::size_t{kScoreRows} * pools,
+                     &s->allocations_) ||
+        !DeviceAlloc(&s->sel_,
+                     std::size_t{max_chunk_} * (top_pools + 1) * c.kpool,
+                     &s->allocations_)) {
+      Fail(error, "hy4: dual-gpu session score/sel alloc failed");
+      return nullptr;
+    }
+    return s;
+  }
   const mem::StateDeclaration decl = DeclareSessionState(max_context);
   s->state_ = mem::SessionState::Create(decl, error);
   if (!s->state_)
@@ -884,6 +937,7 @@ bool Session::EnsureLogits(std::string* error) const {
     logits_on_host_ = true;
     return true;
   }
+  if (model_->dual_gpu_) (void)hipSetDevice(model_->core_dev_);
   const std::size_t v = model_->config_.n_vocab;
   const float* src =
       model_->decode_scratch_->logits + std::size_t{logits_row0_} * v;
@@ -891,7 +945,8 @@ bool Session::EnsureLogits(std::string* error) const {
   if (model_->head_.sketch) {
     // The pass kept its head inputs instead of its logits.
     const Exec ex{st, model_->blas_, false, model_->gemv_scratch_, nullptr,
-                  model_->halotq_scratch_.xq ? &model_->halotq_scratch_ : nullptr};
+                  model_->halotq_scratch_.xq ? &model_->halotq_scratch_ : nullptr,
+                  false};
     if (!MatVec(model_->weights_.output,
                 model_->head_.x +
                     std::size_t{logits_row0_} * model_->config_.n_embd,
@@ -933,6 +988,7 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
   if (!model_ || !token || logits_count_ == 0 || row >= logits_count_ ||
       logits_gen_ != model_->logits_gen_)
     return false;
+  if (model_->dual_gpu_) (void)hipSetDevice(model_->core_dev_);
   const bool filtered = top_k > 0 || top_p < 1.0f || min_p > 0.0f;
   const std::uint32_t vocab = model_->config_.n_vocab;
   const std::uint32_t expected_words = (vocab + 31) / 32;
@@ -1054,6 +1110,10 @@ Session::~Session() {
 bool Session::Evaluate(std::span<const std::int32_t> tokens,
                        std::vector<float>* logits, bool all_logits,
                        std::string* error, bool prompt) {
+  if (model_->dual_gpu_) {
+    (void)hipSetDevice(model_->core_dev_);
+    if (model_->max_chunk_ <= Model::kVecMax) prompt = false;
+  }
   prompt_pass_ = prompt;
   struct Reset {
     bool& flag;
@@ -1215,6 +1275,7 @@ void Session::RestoreRope(std::int32_t delta, std::uint32_t group_first,
 }
 
 bool Session::EnableTaps(std::span<const std::uint32_t> layers, std::string* error) {
+  if (model_->dual_gpu_) (void)hipSetDevice(model_->core_dev_);
   const Config& c = model_->config();
   if (tap_hidden_) return Fail(error, "hy4: taps already enabled");
   tap_index_.assign(c.n_layer, -1);
@@ -1404,13 +1465,17 @@ void Model::ReleaseWidePasses() const {
 bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   Session& first = *parts.front().session;
   Model& m = *first.model_;
+  if (m.dual_gpu_) {
+    (void)hipSetDevice(m.core_dev_);
+  }
   const Config& c = m.config_;
   const Weights& w = m.weights_;
   hipStream_t st = m.stream_;
   const bool prompt = first.prompt_pass_;
   const Exec ex{st, m.blas_, prompt, m.gemv_scratch_,
                 m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
-                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr,
+                false};
   // Each part's rows follow the previous part's.
   std::vector<Rows> rows;
   std::uint32_t n = 0;
@@ -1976,7 +2041,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
                 m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
-                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr,
+                false};
   const bool batched = n > Model::kVecMax || first.prompt_pass_;
   const std::uint32_t heads = c.n_head[il];
   const std::uint32_t dk = c.kv_lora + c.n_rot;
@@ -2210,7 +2276,8 @@ bool Session::IndexerProject(std::span<const Rows> parts, std::uint32_t il,
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
                 m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
-                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr,
+                false};
   const std::uint32_t d = c.idx_dim;
   const float base = c.rope_base;  // indexer layers are the sparse ones
 
@@ -2318,7 +2385,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, prompt_pass_, m.gemv_scratch_,
                 m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
-                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr,
+                false};
   const bool batched = n > Model::kVecMax || prompt_pass_;
   const std::uint16_t* cur_half = batched ? s.cur_half : nullptr;
   const auto f16_quant = [](const Tensor& w, std::uint32_t m, std::uint32_t k) {
@@ -2369,6 +2437,245 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
   const std::uint32_t f = c.n_ff_exp;
   const std::uint32_t used = c.n_expert_used;
+  const auto dual_fp32_type = [](int type) {
+    return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
+           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
+  };
+  const bool experts_on_core =
+      il < m.layer_experts_on_core_.size() && m.layer_experts_on_core_[il];
+  if (m.dual_gpu_ && !batched && !experts_on_core &&
+      dual_fp32_type(l.gate_exps.type) && dual_fp32_type(l.up_exps.type) &&
+      dual_fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 &&
+      f % 256 == 0) {
+    // Dual-GPU concurrent LatentMoE pipeline:
+    // 1) R9700 (core_dev_): router + routed_down -> posted-write push to Halo.
+    // 2) Halo (halo_dev_, halo_stream_): 16 routed experts -> posted-write push back.
+    // 3) R9700 (core_dev_, st): run ffn_shexp IN PARALLEL while Halo computes experts!
+    // 4) R9700 (core_dev_, st): wait on Halo event -> routed_up + add s.shared.
+    if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
+                error))
+      return false;
+    HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
+                        s.ids, s.route_w, n, c.n_expert, used,
+                        c.expert_norm ? 1 : 0, c.expert_scale, st));
+    if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
+                error))
+      return false;
+    const std::uint32_t slots = n * used;
+    const std::uint32_t ev_slot = il % Model::kDualEventSlots;
+    const bool use_hot = m.hot_experts_per_layer_ > 0 && l.hot_map != nullptr;
+    if (use_hot) {
+      std::uint32_t* rc =
+          m.route_counts_ ? m.route_counts_ + std::size_t{il} * c.n_expert
+                          : nullptr;
+      HY4_CHECK(hy4_split_route_peer_copy(
+          s.latent, m.halo_latent_, n * c.n_latent, s.ids, s.route_w, l.hot_map,
+          m.core_hot_ids_, m.core_hot_w_, m.halo_ids_, m.halo_route_w_, rc,
+          slots, st));
+    } else {
+      HY4_CHECK(hy4_peer_copy_moe_in(s.latent, m.halo_latent_, n * c.n_latent,
+                                     s.ids, m.halo_ids_, s.route_w,
+                                     m.halo_route_w_, slots, st));
+    }
+    HY4_CHECK(hipEventRecord(m.ev_to_halo_[ev_slot], st));
+
+    // Launch routed experts asynchronously on Strix Halo (cold experts only when use_hot).
+    HY4_CHECK(hipSetDevice(m.halo_dev_));
+    hipStream_t hst = m.halo_stream_;
+    HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
+    if (n > 1)
+      HY4_CHECK(hy4_expert_plan(m.halo_ids_, slots, m.halo_route_plan_, hst));
+    const std::int32_t* hplan = n > 1 ? m.halo_route_plan_ : nullptr;
+    HY4_CHECK(hy4_gemv_experts_mixed(
+        l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+        l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), m.halo_latent_,
+        used, m.halo_ids_, hplan, m.halo_route_w_, c.swiglu_clamp[il],
+        m.halo_ffn_c_, f, c.n_latent, slots, n, hst));
+    HY4_CHECK(hy4_gemv_experts(l.down_exps.type, l.down_exps.data, nullptr,
+                               ExpertBytes(l.down_exps), m.halo_ffn_c_, 1,
+                               m.halo_ids_, hplan, nullptr, 0.0f, m.halo_ffn_a_,
+                               c.n_latent, f, slots, n, hst));
+    if (use_hot) {
+      HY4_CHECK(hy4_sum_slots_masked(m.halo_ffn_a_, m.halo_ids_, m.halo_moe_, n,
+                                     used, c.n_latent, hst));
+    } else {
+      HY4_CHECK(hy4_sum_slots(m.halo_ffn_a_, m.halo_moe_, n, used, c.n_latent,
+                              hst));
+    }
+    HY4_CHECK(hy4_peer_copy_bytes(
+        m.halo_moe_, s.moe,
+        static_cast<std::uint64_t>(n) * c.n_latent * sizeof(float), hst));
+    HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
+
+    // Immediately switch back to R9700 and run ffn_shexp + hot experts concurrently!
+    HY4_CHECK(hipSetDevice(m.core_dev_));
+    if (!SwigluVec(l.gate_shexp, l.up_shexp, s.ffn_a, s.ffn_b, s.ffn_c, f,
+                   s.cur, c.n_embd, n, ex, error, nullptr))
+      return false;
+    if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex, error))
+      return false;
+    if (use_hot) {
+      if (n > 1)
+        HY4_CHECK(hy4_expert_plan(m.core_hot_ids_, slots, s.route_plan, st));
+      const std::int32_t* cplan = n > 1 ? s.route_plan : nullptr;
+      HY4_CHECK(hy4_gemv_experts_mixed(
+          l.hot_gate_exps.type, l.hot_gate_exps.data,
+          ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
+          l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), s.latent, used,
+          m.core_hot_ids_, cplan, m.core_hot_w_, c.swiglu_clamp[il], s.ffn_c, f,
+          c.n_latent, slots, n, st));
+      HY4_CHECK(hy4_gemv_experts(
+          l.hot_down_exps.type, l.hot_down_exps.data, nullptr,
+          ExpertBytes(l.hot_down_exps), s.ffn_c, 1, m.core_hot_ids_, cplan,
+          nullptr, 0.0f, s.ffn_a, c.n_latent, f, slots, n, st));
+      HY4_CHECK(hy4_sum_slots_masked(s.ffn_a, m.core_hot_ids_, m.core_hot_moe_,
+                                     n, used, c.n_latent, st));
+    }
+
+    // Join Halo's routed output, add R9700's hot-expert output, and project up.
+    HY4_CHECK(hipStreamWaitEvent(st, m.ev_to_core_[ev_slot], 0));
+    if (use_hot) {
+      HY4_CHECK(hy4_add(s.moe, m.core_hot_moe_, s.moe,
+                        std::uint64_t{n} * c.n_latent, st));
+    }
+    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                     ex, error);
+  }
+  if (m.dual_gpu_ && batched && !experts_on_core &&
+      dual_fp32_type(l.gate_exps.type) && dual_fp32_type(l.up_exps.type) &&
+      dual_fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 &&
+      f % 256 == 0) {
+    // Dual-GPU full-WMMA batched prefill:
+    // - R9700 (gfx1201): BF16 WMMA router + FP16 WMMA routed_down -> posted-write
+    //   FP16 latent + ids + route_w to Halo.
+    // - Halo (gfx1151): native hy4_f16_routed WMMA experts -> hy4_sum_slots_half
+    //   -> posted-write FP16 moe_half back to R9700.
+    // - R9700 (CONCURRENT!): native RDNA4 FP16 WMMA ffn_shexp (MatVecPair +
+    //   hy4_swiglu_half + DenseF16).
+    // - R9700: wait on Halo event -> FP16 WMMA routed_up + hy4_add_rms_norm!
+    if (l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
+      HY4_CHECK(hy4_gemm_nt_bf16_wmma(
+          s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
+          n, c.n_expert, c.n_embd, st));
+    } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n,
+                       ex, error)) {
+      return false;
+    }
+    HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
+                        s.ids, s.route_w, n, c.n_expert, used,
+                        c.expert_norm ? 1 : 0, c.expert_scale, st));
+    auto* latent_half = reinterpret_cast<std::uint16_t*>(s.latent);
+    if (!DenseF16(l.routed_down, cur_half, latent_half, c.n_latent, c.n_embd, n,
+                  HY4_F16_X_HALF | HY4_F16_OUT_HALF, ex, error))
+      return false;
+    const std::uint32_t slots = n * used;
+    const std::uint32_t ev_slot = il % Model::kDualEventSlots;
+    const bool use_hot = m.hot_experts_per_layer_ > 0 && l.hot_map != nullptr;
+    auto* halo_lat_half = reinterpret_cast<std::uint16_t*>(m.halo_latent_);
+    if (use_hot) {
+      std::uint32_t* rc =
+          m.route_counts_ ? m.route_counts_ + std::size_t{il} * c.n_expert
+                          : nullptr;
+      HY4_CHECK(hy4_split_route_peer_copy(
+          reinterpret_cast<const float*>(latent_half), m.halo_latent_,
+          (n * c.n_latent) / 2, s.ids, s.route_w, l.hot_map, m.core_hot_ids_,
+          m.core_hot_w_, m.halo_ids_, m.halo_route_w_, rc, slots, st));
+    } else {
+      // Copy FP16 latent (half as many 32-bit words as FP32) + ids + route_w in 1 launch.
+      HY4_CHECK(hy4_peer_copy_moe_in(
+          reinterpret_cast<const float*>(latent_half), m.halo_latent_,
+          (n * c.n_latent) / 2, s.ids, m.halo_ids_, s.route_w, m.halo_route_w_,
+          slots, st));
+    }
+    HY4_CHECK(hipEventRecord(m.ev_to_halo_[ev_slot], st));
+
+    // Launch native gfx1151 WMMA routed experts asynchronously on Strix Halo!
+    HY4_CHECK(hipSetDevice(m.halo_dev_));
+    hipStream_t hst = m.halo_stream_;
+    HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
+    std::int32_t* d_rows = m.halo_route_plan_;
+    std::int32_t* d_bounds = d_rows + slots;
+    std::int32_t* d_tiles = d_bounds + c.n_expert + 1;
+    const std::uint32_t max_tiles =
+        hy4_f16_routed_max_tiles(slots, c.n_expert);
+    HY4_CHECK(hy4_f16_routed_plan_gpu(m.halo_ids_, slots, c.n_expert, d_rows,
+                                      d_bounds, d_tiles, max_tiles, hst));
+    auto* hmid = reinterpret_cast<std::uint16_t*>(m.halo_ffn_c_);
+    HY4_CHECK(hy4_f16_routed_mixed(
+        l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+        l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), halo_lat_half,
+        used, d_rows, d_bounds, d_tiles, max_tiles, m.halo_route_w_,
+        c.swiglu_clamp[il], hmid, f, c.n_latent, hst));
+    HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
+                             ExpertBytes(l.down_exps), hmid, 1, d_rows,
+                             d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
+                             m.halo_ffn_a_, c.n_latent, f, hst));
+    auto* halo_moe_half = reinterpret_cast<std::uint16_t*>(m.halo_moe_);
+    auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
+    if (use_hot) {
+      HY4_CHECK(hy4_sum_slots_masked_half(m.halo_ffn_a_, m.halo_ids_,
+                                          halo_moe_half, n, used, c.n_latent,
+                                          hst));
+    } else {
+      HY4_CHECK(hy4_sum_slots_half(m.halo_ffn_a_, halo_moe_half, n, used,
+                                   c.n_latent, hst));
+    }
+    HY4_CHECK(hy4_peer_copy_bytes(
+        halo_moe_half, moe_half,
+        static_cast<std::uint64_t>(n) * c.n_latent * sizeof(std::uint16_t),
+        hst));
+    HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
+
+    // Concurrently run ffn_shexp + hot experts on R9700 with RDNA4 FP16 WMMA!
+    HY4_CHECK(hipSetDevice(m.core_dev_));
+    if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
+                    c.n_embd, n, ex, error, cur_half))
+      return false;
+    auto* ffn_half = reinterpret_cast<std::uint16_t*>(s.ffn_c);
+    HY4_CHECK(
+        hy4_swiglu_half(s.ffn_a, s.ffn_b, nullptr, ffn_half, n, f, 0.0f, st));
+    if (!DenseF16(l.down_shexp, ffn_half, s.shared, c.n_embd, f, n,
+                  HY4_F16_X_HALF, ex, error))
+      return false;
+    auto* hot_moe_half = reinterpret_cast<std::uint16_t*>(m.core_hot_moe_);
+    if (use_hot) {
+      const std::uint32_t hot_k =
+          static_cast<std::uint32_t>(l.hot_gate_exps.dims[2]);
+      std::int32_t* c_rows = s.route_plan;
+      std::int32_t* c_bounds = c_rows + slots;
+      std::int32_t* c_tiles = c_bounds + hot_k + 1;
+      const std::uint32_t c_max_tiles =
+          hy4_f16_routed_max_tiles(slots, hot_k);
+      HY4_CHECK(hy4_f16_routed_plan_gpu(m.core_hot_ids_, slots, hot_k, c_rows,
+                                        c_bounds, c_tiles, c_max_tiles, st));
+      HY4_CHECK(hy4_f16_routed_mixed(
+          l.hot_gate_exps.type, l.hot_gate_exps.data,
+          ExpertBytes(l.hot_gate_exps), l.hot_up_exps.type,
+          l.hot_up_exps.data, ExpertBytes(l.hot_up_exps), latent_half, used,
+          c_rows, c_bounds, c_tiles, c_max_tiles, m.core_hot_w_,
+          c.swiglu_clamp[il], ffn_half, f, c.n_latent, st));
+      HY4_CHECK(hy4_f16_routed(l.hot_down_exps.type, l.hot_down_exps.data,
+                               nullptr, ExpertBytes(l.hot_down_exps), ffn_half,
+                               1, c_rows, c_bounds, c_tiles, c_max_tiles,
+                               nullptr, 0.0f, s.ffn_a, c.n_latent, f, st));
+      HY4_CHECK(hy4_sum_slots_masked_half(s.ffn_a, m.core_hot_ids_,
+                                          hot_moe_half, n, used, c.n_latent,
+                                          st));
+    }
+
+    // Join Halo's FP16 routed output, add R9700's hot-expert output, and project up!
+    HY4_CHECK(hipStreamWaitEvent(st, m.ev_to_core_[ev_slot], 0));
+    if (use_hot) {
+      HY4_CHECK(hy4_add_half(moe_half, hot_moe_half, moe_half,
+                             std::uint64_t{n} * c.n_latent, st));
+    }
+    if (!DenseF16(l.routed_up, moe_half, s.y, c.n_embd, c.n_latent, n,
+                  HY4_F16_X_HALF, ex, error))
+      return false;
+    HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
+                               c.n_embd, c.rms_eps, st));
+    return true;
+  }
   // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
