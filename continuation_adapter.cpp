@@ -22,6 +22,47 @@ void Check(hipError_t result) {
   if (result != hipSuccess) throw std::runtime_error(hipGetErrorString(result));
 }
 
+// Dual-GPU snapshot copy on core_dev_ (e.g. RDNA 4 gfx1201): stock gufo's
+// CopyAlignedSnapshot kernel is compiled for gfx1150;gfx1151 only and fails
+// with hipErrorInvalidImage on gfx1201. Splitting at HIP host-registration
+// boundaries and using hipMemcpy on core_dev_ works across all architectures.
+std::size_t RegisteredSpan(const unsigned char* host, std::size_t bytes) {
+  void* start = nullptr;
+  std::size_t size = 0;
+  auto* ptr = const_cast<unsigned char*>(host);
+  if (hipPointerGetAttribute(&start, HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+                             ptr) != hipSuccess ||
+      hipPointerGetAttribute(&size, HIP_POINTER_ATTRIBUTE_RANGE_SIZE,
+                             ptr) != hipSuccess) {
+    (void)hipGetLastError();
+    return bytes;
+  }
+  const auto* first = static_cast<const unsigned char*>(start);
+  return host >= first && host < first + size
+             ? std::min<std::size_t>(bytes, first + size - host)
+             : bytes;
+}
+
+hipError_t DualCopySnapshot(int core_dev, void* dst, const void* src,
+                            std::size_t bytes, bool to_host) {
+  if (!bytes || !dst || !src) return hipSuccess;
+  if (const hipError_t e = hipSetDevice(core_dev); e != hipSuccess) return e;
+  auto* d = static_cast<unsigned char*>(dst);
+  const auto* s = static_cast<const unsigned char*>(src);
+  const hipMemcpyKind kind =
+      to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
+  while (bytes > 0) {
+    const auto* host = to_host ? d : s;
+    const std::size_t chunk = std::max<std::size_t>(1, RegisteredSpan(host, bytes));
+    if (const hipError_t e = hipMemcpy(d, s, chunk, kind); e != hipSuccess)
+      return e;
+    d += chunk;
+    s += chunk;
+    bytes -= chunk;
+  }
+  return hipSuccess;
+}
+
 // Tokens and pooled keys are small rows; latent rows are 2304 bytes, so
 // their chunks hold fewer.
 constexpr Rows kSmallChunkRows = 2048;
@@ -426,6 +467,9 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot, cach
     if (bytes.empty()) return;
     if (c.part == ContinuationPart::kTokens) {
       std::memcpy(bytes.data(), source, bytes.size());
+    } else if (model_->dual_gpu()) {
+      Check(DualCopySnapshot(model_->core_dev(), bytes.data(), source,
+                             bytes.size(), /*to_host=*/true));
     } else {
       Check(hip::CopySnapshotToHost(bytes.data(), source, bytes.size(), transfer.Native()));
     }
@@ -469,6 +513,9 @@ cache::Completion ContinuationAdapter::CopyRowsIn(cache::Slot& slot, cache::Comp
       if (bytes.empty()) return;
       if (c.part == ContinuationPart::kTokens) {
         std::memcpy(destination, bytes.data(), bytes.size());
+      } else if (model_->dual_gpu()) {
+        Check(DualCopySnapshot(model_->core_dev(), destination, bytes.data(),
+                               bytes.size(), /*to_host=*/false));
       } else {
         Check(hip::CopySnapshotToDevice(destination, bytes.data(), bytes.size(),
                                         transfer));
@@ -517,6 +564,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(const cache::Slot& sl
       auto* destination = bytes.data() + first - offset;
       if (piece.host) {
         std::memcpy(destination, source, end - first);
+      } else if (model_->dual_gpu()) {
+        Check(DualCopySnapshot(model_->core_dev(), destination, source,
+                               end - first, /*to_host=*/true));
       } else {
         Check(hip::CopySnapshotToHost(destination, source, end - first, transfer.Native()));
       }
@@ -555,6 +605,9 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(cache::Slot& slot, cache
         const auto* source = bytes.data() + first - offset;
         if (piece.host) {
           std::memcpy(destination, source, end - first);
+        } else if (model_->dual_gpu()) {
+          Check(DualCopySnapshot(model_->core_dev(), destination, source,
+                                 end - first, /*to_host=*/false));
         } else {
           Check(hip::CopySnapshotToDevice(destination, source, end - first,
                                           transfer));
