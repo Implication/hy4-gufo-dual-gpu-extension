@@ -88,12 +88,9 @@ Model::~Model() {
         e = nullptr;
       }
     }
-    for (hipEvent_t* pe : {&prof_h0_, &prof_h1_}) {
-      if (*pe) {
-        (void)hipEventDestroy(*pe);
-        *pe = nullptr;
-      }
-    }
+    for (auto& layer : profile_layers_)
+      for (auto& event : layer.halo)
+        if (event) (void)hipEventDestroy(event);
     if (halo_stream_) {
       (void)hipStreamDestroy(halo_stream_);
       halo_stream_ = nullptr;
@@ -107,12 +104,9 @@ Model::~Model() {
         e = nullptr;
       }
     }
-    for (hipEvent_t* pe : {&prof_c0_, &prof_c1_, &prof_c2_, &prof_c3_, &prof_c4_}) {
-      if (*pe) {
-        (void)hipEventDestroy(*pe);
-        *pe = nullptr;
-      }
-    }
+    for (auto& layer : profile_layers_)
+      for (auto& event : layer.core)
+        if (event) (void)hipEventDestroy(event);
   }
   if (side_stream_)
     (void)hipStreamSynchronize(side_stream_);

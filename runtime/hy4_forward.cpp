@@ -525,15 +525,18 @@ bool Model::AllocScratch(std::string* error) {
       if (dp[0] != '\0' && dp[0] != '0') {
         dual_profile_ = true;
         bool ev_ok = true;
-        for (hipEvent_t* pe :
-             {&prof_c0_, &prof_c1_, &prof_c2_, &prof_c3_, &prof_c4_}) {
-          if (hipEventCreate(pe) != hipSuccess) ev_ok = false;
-        }
+        profile_layers_.resize(config_.n_layer);
+        for (auto& layer : profile_layers_)
+          for (auto& event : layer.core)
+            if (hipEventCreate(&event) != hipSuccess) ev_ok = false;
         if (ev_ok && hipSetDevice(halo_dev_) == hipSuccess) {
-          for (hipEvent_t* pe : {&prof_h0_, &prof_h1_}) {
-            if (hipEventCreate(pe) != hipSuccess) ev_ok = false;
-          }
-          (void)hipSetDevice(core_dev_);
+          for (auto& layer : profile_layers_)
+            for (auto& event : layer.halo)
+              if (hipEventCreate(&event) != hipSuccess) ev_ok = false;
+          if (hipSetDevice(core_dev_) != hipSuccess)
+            return Fail(error, "hy4: cannot restore core after timer setup");
+        } else {
+          ev_ok = false;
         }
         if (!ev_ok) {
           dual_profile_ = false;
@@ -1738,21 +1741,16 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     return hy4_hc_post(s.y, s.h, s.post, s.h, n, c.hc, c.n_embd, st);
   };
 
-  if (m.dual_profile_) {
-    m.prof_pass_active_ = batched || ((m.prof_decode_calls_++ % 16) == 0);
-    m.prof_attn_ms_ = 0.0;
-    m.prof_route_push_ms_ = 0.0;
-    m.prof_core_moe_ms_ = 0.0;
-    m.prof_wait_halo_ms_ = 0.0;
-    m.prof_halo_moe_ms_ = 0.0;
-    m.prof_max_wait_ms_ = 0.0f;
-    m.prof_max_wait_layer_ = 0;
-    m.prof_moe_layers_ = 0;
-  }
+  // A yielded prompt can run a nested decode on the same model. Skip the
+  // outer pass so the nested pass has exclusive use of the timing events.
+  m.prof_pass_active_ = m.dual_profile_ && yield_after.empty() &&
+                        (batched || ((m.prof_decode_calls_++ % 16) == 0));
+  if (m.prof_pass_active_)
+    for (auto& layer : m.profile_layers_) layer.split = false;
 
   for (std::uint32_t il = 0; il < c.n_layer; ++il) {
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c0_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[0], st));
     const Layer& l = w.layers[il];
     const int e = c.EngramIndex(il);
     if (e >= 0 && post_pending)
@@ -1816,9 +1814,11 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                        c.n_embd, st);
     }
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c1_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[1], st));
     if (!first.Ffn(il, n, error))
       return false;
+    if (m.prof_pass_active_)
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[5], st));
     post_pending = true;
     // Ffn normed s.y in batched passes only (fused with residual add on MoE).
     if (!batched)
@@ -1844,19 +1844,30 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     }
   }
 
-  if (m.prof_pass_active_ && m.prof_moe_layers_ > 0) {
-    const double sum_ms = m.prof_attn_ms_ + m.prof_route_push_ms_ +
-                          m.prof_core_moe_ms_ + m.prof_wait_halo_ms_;
-    std::fprintf(
-        stderr,
-        "hy4 dual-prof [%s n=%u] layers=%u attn=%.1fms route+push=%.1fms "
-        "r9700_moe=%.1fms wait_halo=%.1fms (halo_moe=%.1fms "
-        "max_wait=%.2fms@L%u) sum=%.1fms\n",
-        batched ? "prefill" : "decode", n, m.prof_moe_layers_, m.prof_attn_ms_,
-        m.prof_route_push_ms_, m.prof_core_moe_ms_, m.prof_wait_halo_ms_,
-        m.prof_halo_moe_ms_, m.prof_max_wait_ms_, m.prof_max_wait_layer_,
-        sum_ms);
+  if (m.prof_pass_active_) {
     m.prof_pass_active_ = false;
+    // One barrier per sampled pass, never between routed layers. The final
+    // core marker follows all joins, including every return peer write.
+    HY4_CHECK(hipEventSynchronize(m.profile_layers_.back().core[5]));
+    const auto seq = ++m.prof_sequence_;
+    for (std::uint32_t i = 0; i < c.n_layer; ++i) {
+      const auto& t = m.profile_layers_[i];
+      if (!t.split) continue;
+      float d[7]{};
+      for (int j = 0; j < 5; ++j)
+        HY4_CHECK(hipEventElapsedTime(&d[j], t.core[j], t.core[j + 1]));
+      // These event pairs belong to the same device. Restore core even on error.
+      HY4_CHECK(hipSetDevice(m.halo_dev_));
+      const auto work = hipEventElapsedTime(&d[5], t.halo[0], t.halo[1]);
+      const auto copy = hipEventElapsedTime(&d[6], t.halo[1], t.halo[2]);
+      HY4_CHECK(hipSetDevice(m.core_dev_));
+      HY4_CHECK(work);
+      HY4_CHECK(copy);
+      std::fprintf(stderr, "hy4-join %llu %s %u %u %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                   static_cast<unsigned long long>(seq),
+                   first.prompt_pass_ ? "prompt" : "target", n, i,
+                   d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
+    }
   }
 
   // Head: reduce the streams, norm, project.
@@ -2550,14 +2561,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     }
     HY4_CHECK(hipEventRecord(m.ev_to_halo_[ev_slot], st));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c2_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[2], st));
 
     // Launch routed experts asynchronously on Strix Halo (cold experts only when use_hot).
     HY4_CHECK(hipSetDevice(m.halo_dev_));
     hipStream_t hst = m.halo_stream_;
     HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_h0_, hst));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[0], hst));
     float* halo_exp_out = m.halo_ffn_a_;
     if (is_halotq_exps) {
       if (!halotq::rocm::HaloTqMoeDecode(
@@ -2590,11 +2601,13 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       HY4_CHECK(hy4_sum_slots(halo_exp_out, m.halo_moe_, n, used, c.n_latent,
                               hst));
     }
+    if (m.prof_pass_active_)
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[1], hst));
     HY4_CHECK(hy4_peer_copy_bytes(
         m.halo_moe_, s.moe,
         static_cast<std::uint64_t>(n) * c.n_latent * sizeof(float), hst));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_h1_, hst));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[2], hst));
     HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
 
     // Immediately switch back to R9700 and run ffn_shexp + hot experts concurrently!
@@ -2635,30 +2648,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
     // Join Halo's routed output, add R9700's hot-expert output, and project up.
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c3_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[3], st));
     HY4_CHECK(hipStreamWaitEvent(st, m.ev_to_core_[ev_slot], 0));
     if (m.prof_pass_active_) {
-      HY4_CHECK(hipEventRecord(m.prof_c4_, st));
-      HY4_CHECK(hipEventSynchronize(m.prof_c4_));
-      float d_attn = 0, d_rp = 0, d_cm = 0, d_wh = 0, d_hm = 0;
-      (void)hipEventElapsedTime(&d_attn, m.prof_c0_, m.prof_c1_);
-      (void)hipEventElapsedTime(&d_rp, m.prof_c1_, m.prof_c2_);
-      (void)hipEventElapsedTime(&d_cm, m.prof_c2_, m.prof_c3_);
-      (void)hipEventElapsedTime(&d_wh, m.prof_c3_, m.prof_c4_);
-      (void)hipSetDevice(m.halo_dev_);
-      (void)hipEventSynchronize(m.prof_h1_);
-      (void)hipEventElapsedTime(&d_hm, m.prof_h0_, m.prof_h1_);
-      (void)hipSetDevice(m.core_dev_);
-      m.prof_attn_ms_ += d_attn;
-      m.prof_route_push_ms_ += d_rp;
-      m.prof_core_moe_ms_ += d_cm;
-      m.prof_wait_halo_ms_ += d_wh;
-      m.prof_halo_moe_ms_ += d_hm;
-      if (d_wh > m.prof_max_wait_ms_) {
-        m.prof_max_wait_ms_ = d_wh;
-        m.prof_max_wait_layer_ = il;
-      }
-      ++m.prof_moe_layers_;
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[4], st));
+      m.profile_layers_[il].split = true;
     }
     if (use_hot) {
       HY4_CHECK(hy4_add(s.moe, m.core_hot_moe_, s.moe,
@@ -2706,14 +2700,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     }
     HY4_CHECK(hipEventRecord(m.ev_to_halo_[ev_slot], st));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c2_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[2], st));
 
     // Launch routed experts asynchronously on Strix Halo!
     HY4_CHECK(hipSetDevice(m.halo_dev_));
     hipStream_t hst = m.halo_stream_;
     HY4_CHECK(hipStreamWaitEvent(hst, m.ev_to_halo_[ev_slot], 0));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_h0_, hst));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[0], hst));
     std::int32_t* d_rows = m.halo_route_plan_;
     std::int32_t* d_bounds = d_rows + slots;
     std::int32_t* d_tiles = d_bounds + c.n_expert + 1;
@@ -2755,12 +2749,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                      c.n_latent, hst));
       }
     }
+    if (m.prof_pass_active_)
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[1], hst));
     HY4_CHECK(hy4_peer_copy_bytes(
         halo_moe_half, moe_half,
         static_cast<std::uint64_t>(n) * c.n_latent * sizeof(std::uint16_t),
         hst));
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_h1_, hst));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[2], hst));
     HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
 
     // Concurrently run ffn_shexp + hot experts on R9700!
@@ -2814,30 +2810,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
     // Join Halo's FP16 routed output, add R9700's hot-expert output, and project up!
     if (m.prof_pass_active_)
-      HY4_CHECK(hipEventRecord(m.prof_c3_, st));
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[3], st));
     HY4_CHECK(hipStreamWaitEvent(st, m.ev_to_core_[ev_slot], 0));
     if (m.prof_pass_active_) {
-      HY4_CHECK(hipEventRecord(m.prof_c4_, st));
-      HY4_CHECK(hipEventSynchronize(m.prof_c4_));
-      float d_attn = 0, d_rp = 0, d_cm = 0, d_wh = 0, d_hm = 0;
-      (void)hipEventElapsedTime(&d_attn, m.prof_c0_, m.prof_c1_);
-      (void)hipEventElapsedTime(&d_rp, m.prof_c1_, m.prof_c2_);
-      (void)hipEventElapsedTime(&d_cm, m.prof_c2_, m.prof_c3_);
-      (void)hipEventElapsedTime(&d_wh, m.prof_c3_, m.prof_c4_);
-      (void)hipSetDevice(m.halo_dev_);
-      (void)hipEventSynchronize(m.prof_h1_);
-      (void)hipEventElapsedTime(&d_hm, m.prof_h0_, m.prof_h1_);
-      (void)hipSetDevice(m.core_dev_);
-      m.prof_attn_ms_ += d_attn;
-      m.prof_route_push_ms_ += d_rp;
-      m.prof_core_moe_ms_ += d_cm;
-      m.prof_wait_halo_ms_ += d_wh;
-      m.prof_halo_moe_ms_ += d_hm;
-      if (d_wh > m.prof_max_wait_ms_) {
-        m.prof_max_wait_ms_ = d_wh;
-        m.prof_max_wait_layer_ = il;
-      }
-      ++m.prof_moe_layers_;
+      HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[4], st));
+      m.profile_layers_[il].split = true;
     }
     if (use_hot) {
       HY4_CHECK(hy4_add_half(moe_half, hot_moe_half, moe_half,

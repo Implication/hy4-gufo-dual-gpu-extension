@@ -258,22 +258,14 @@ private:
   // Lightweight GPU-event profiler (HY4_DUAL_PROFILE=1).
   bool dual_profile_ = false;
   bool prof_pass_active_ = false;
-  hipEvent_t prof_c0_ = nullptr;
-  hipEvent_t prof_c1_ = nullptr;
-  hipEvent_t prof_c2_ = nullptr;
-  hipEvent_t prof_c3_ = nullptr;
-  hipEvent_t prof_c4_ = nullptr;
-  hipEvent_t prof_h0_ = nullptr;
-  hipEvent_t prof_h1_ = nullptr;
-  double prof_attn_ms_ = 0.0;
-  double prof_route_push_ms_ = 0.0;
-  double prof_core_moe_ms_ = 0.0;
-  double prof_wait_halo_ms_ = 0.0;
-  double prof_halo_moe_ms_ = 0.0;
-  float prof_max_wait_ms_ = 0.0f;
-  std::uint32_t prof_max_wait_layer_ = 0;
-  std::uint32_t prof_moe_layers_ = 0;
+  struct LayerProfile {
+    hipEvent_t core[6]{};
+    hipEvent_t halo[3]{};
+    bool split = false;
+  };
+  std::vector<LayerProfile> profile_layers_;
   std::uint64_t prof_decode_calls_ = 0;
+  std::uint64_t prof_sequence_ = 0;
   float* halo_latent_ = nullptr;
   std::int32_t* halo_ids_ = nullptr;
   float* halo_route_w_ = nullptr;
