@@ -461,16 +461,19 @@ __global__ void expert_plan_kernel(const int32_t* __restrict__ ids,
   if (s < slots)
     sid[s] = ids[s];
   __syncthreads();
-  int32_t id = 0, col = 0, count = 0, first = (int32_t)s;
+  int32_t id = -1, col = 0, count = 0, first = -1;
   if (s < slots) {
     id = sid[s];
-    for (uint32_t o = 0; o < slots; ++o) {
-      const bool same = sid[o] == id;
-      count += same;
-      if (o < s && same) {
-        ++col;
-        if ((int32_t)o < first)
-          first = (int32_t)o;
+    if (id >= 0) {
+      first = (int32_t)s;
+      for (uint32_t o = 0; o < slots; ++o) {
+        const bool same = sid[o] == id;
+        count += same;
+        if (o < s && same) {
+          ++col;
+          if ((int32_t)o < first)
+            first = (int32_t)o;
+        }
       }
     }
     first_of[s] = first;
@@ -485,13 +488,15 @@ __global__ void expert_plan_kernel(const int32_t* __restrict__ ids,
   __syncthreads();
   if (s >= slots)
     return;
-  int32_t* g = plan + 1 + group_of[first] * kPlanGroup;
-  if (first == (int32_t)s) {
-    g[0] = id;
-    g[1] = count;
+  if (first >= 0) {
+    int32_t* g = plan + 1 + group_of[first] * kPlanGroup;
+    if (first == (int32_t)s) {
+      g[0] = id;
+      g[1] = count;
+    }
+    if (col < kPlanCols)
+      g[2 + col] = (int32_t)s;
   }
-  if (col < kPlanCols)
-    g[2 + col] = (int32_t)s;
   if (s == slots - 1) {
     int32_t groups = 0;
     for (uint32_t o = 0; o < slots; ++o)
@@ -520,6 +525,8 @@ __global__ void __launch_bounds__(kWave* kSingleWaves)
   constexpr uint32_t kRows = (kWave / F::kTasks) * kSingleWaves;
   const uint32_t slot = blockIdx.y;
   const int32_t expert = ids[slot];
+  if (expert < 0)
+    return;
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
   const int t = lane % F::kTasks;

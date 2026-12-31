@@ -661,6 +661,38 @@ int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
 int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
                    uint64_t b_bytes, hipStream_t stream);
 
+/* Posted-write peer copy (uint4 vectorized) for dual-GPU PCIe/USB4 transfers. */
+int hy4_peer_copy_bytes(const void* src, void* dst, uint64_t bytes,
+                        hipStream_t stream);
+/* Batched posted-write peer copy of MoE inputs (latent + ids + route_w). */
+int hy4_peer_copy_moe_in(const float* lat_src, float* lat_dst,
+                         uint32_t lat_floats, const int32_t* ids_src,
+                         int32_t* ids_dst, const float* w_src, float* w_dst,
+                         uint32_t slots, hipStream_t stream);
+/* Batched posted-write peer copy converting FP32 latent to FP16 on the fly. */
+int hy4_peer_copy_moe_in_f16(const float* lat_src, uint16_t* lat_dst_half,
+                             uint32_t lat_floats, const int32_t* ids_src,
+                             int32_t* ids_dst, const float* w_src, float* w_dst,
+                             uint32_t slots, hipStream_t stream);
+/* Intra-layer hot-expert split + posted-write peer copy in one launch. */
+int hy4_split_route_peer_copy(const float* lat_src, float* lat_dst,
+                              uint32_t lat_words, const int32_t* ids_src,
+                              const float* w_src, const int32_t* hot_map,
+                              int32_t* core_ids, float* core_w,
+                              int32_t* halo_ids, float* halo_w,
+                              uint32_t* route_counts, uint32_t slots,
+                              hipStream_t stream);
+/* Masked sum of expert slots: skips any slot s where ids[t*k + s] < 0. */
+int hy4_sum_slots_masked(const float* y, const int32_t* ids, float* out,
+                         uint32_t n, uint32_t k, uint32_t dim,
+                         hipStream_t stream);
+int hy4_sum_slots_masked_half(const float* y, const int32_t* ids,
+                              uint16_t* out_half, uint32_t n, uint32_t k,
+                              uint32_t dim, hipStream_t stream);
+/* Elementwise FP16 add: out[i] = a[i] + b[i]. */
+int hy4_add_half(const uint16_t* a, const uint16_t* b, uint16_t* out,
+                 uint64_t count, hipStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

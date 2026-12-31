@@ -1775,6 +1775,45 @@ __global__ void SumSlotsHalf(const float* y, _Float16* out_half, uint32_t k,
   }
 }
 
+__global__ void SumSlotsMasked(const float* y, const int32_t* ids, float* out,
+                               uint32_t k, uint32_t dim) {
+  const uint32_t t = blockIdx.y;
+  const int32_t* tids = ids + (uint64_t)t * k;
+  for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < dim;
+       c += gridDim.x * blockDim.x) {
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < k; ++s) {
+      if (tids[s] >= 0)
+        acc += y[((uint64_t)t * k + s) * dim + c];
+    }
+    out[(uint64_t)t * dim + c] = acc;
+  }
+}
+
+__global__ void SumSlotsMaskedHalf(const float* y, const int32_t* ids,
+                                   _Float16* out_half, uint32_t k,
+                                   uint32_t dim) {
+  const uint32_t t = blockIdx.y;
+  const int32_t* tids = ids + (uint64_t)t * k;
+  for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < dim;
+       c += gridDim.x * blockDim.x) {
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < k; ++s) {
+      if (tids[s] >= 0)
+        acc += y[((uint64_t)t * k + s) * dim + c];
+    }
+    asm volatile("" : "+v"(acc));
+    out_half[(uint64_t)t * dim + c] = (_Float16)acc;
+  }
+}
+
+__global__ void AddHalf(const _Float16* a, const _Float16* b, _Float16* out,
+                        uint64_t count) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    out[i] = (_Float16)((float)a[i] + (float)b[i]);
+}
+
 __global__ void AddBiasRows(float* x, const float* bias, uint32_t rows_per_token, uint32_t dim) {
   const uint32_t t = blockIdx.y;
   const uint64_t total = (uint64_t)rows_per_token * dim;
@@ -5199,6 +5238,125 @@ int hy4_quantize_q8_0_bf16(const uint16_t* src, uint64_t blocks, void* dst,
   return Status();
 }
 
+namespace {
+
+__global__ void PeerCopyBytesKernel(const uint8_t* __restrict__ src,
+                                    uint8_t* __restrict__ dst,
+                                    uint64_t bytes) {
+  const uint64_t tid =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  const uint64_t vecs = bytes >> 4;
+  const auto* s4 = reinterpret_cast<const uint4*>(src);
+  auto* d4 = reinterpret_cast<uint4*>(dst);
+  for (uint64_t i = tid; i < vecs; i += stride) {
+    d4[i] = s4[i];
+  }
+  const uint64_t tail_start = vecs << 4;
+  for (uint64_t i = tail_start + tid; i < bytes; i += stride) {
+    dst[i] = src[i];
+  }
+}
+
+__global__ void PeerCopyMoeInKernel(const float* __restrict__ lat_src,
+                                    float* __restrict__ lat_dst,
+                                    uint32_t lat_floats,
+                                    const int32_t* __restrict__ ids_src,
+                                    int32_t* __restrict__ ids_dst,
+                                    const float* __restrict__ w_src,
+                                    float* __restrict__ w_dst, uint32_t slots) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t lat_vecs = lat_floats >> 2;
+  const auto* ls4 = reinterpret_cast<const float4*>(lat_src);
+  auto* ld4 = reinterpret_cast<float4*>(lat_dst);
+  for (uint32_t i = tid; i < lat_vecs; i += stride) {
+    ld4[i] = ls4[i];
+  }
+  for (uint32_t i = (lat_vecs << 2) + tid; i < lat_floats; i += stride) {
+    lat_dst[i] = lat_src[i];
+  }
+  for (uint32_t i = tid; i < slots; i += stride) {
+    ids_dst[i] = ids_src[i];
+    w_dst[i] = w_src[i];
+  }
+}
+
+__global__ void PeerCopyMoeInF16Kernel(const float* __restrict__ lat_src,
+                                       _Float16* __restrict__ lat_dst,
+                                       uint32_t lat_floats,
+                                       const int32_t* __restrict__ ids_src,
+                                       int32_t* __restrict__ ids_dst,
+                                       const float* __restrict__ w_src,
+                                       float* __restrict__ w_dst,
+                                       uint32_t slots) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t lat_vecs = lat_floats >> 2;
+  const auto* ls4 = reinterpret_cast<const float4*>(lat_src);
+  auto* ld4 = reinterpret_cast<uint2*>(lat_dst);
+  for (uint32_t i = tid; i < lat_vecs; i += stride) {
+    const float4 v = ls4[i];
+    union {
+      _Float16 h[4];
+      uint2 u;
+    } out;
+    out.h[0] = static_cast<_Float16>(v.x);
+    out.h[1] = static_cast<_Float16>(v.y);
+    out.h[2] = static_cast<_Float16>(v.z);
+    out.h[3] = static_cast<_Float16>(v.w);
+    ld4[i] = out.u;
+  }
+  for (uint32_t i = (lat_vecs << 2) + tid; i < lat_floats; i += stride) {
+    lat_dst[i] = static_cast<_Float16>(lat_src[i]);
+  }
+  for (uint32_t i = tid; i < slots; i += stride) {
+    ids_dst[i] = ids_src[i];
+    w_dst[i] = w_src[i];
+  }
+}
+
+__global__ void SplitRoutePeerCopyKernel(
+    const float* __restrict__ lat_src, float* __restrict__ lat_dst,
+    uint32_t lat_words, const int32_t* __restrict__ ids_src,
+    const float* __restrict__ w_src, const int32_t* __restrict__ hot_map,
+    int32_t* __restrict__ core_ids, float* __restrict__ core_w,
+    int32_t* __restrict__ halo_ids, float* __restrict__ halo_w,
+    uint32_t* __restrict__ route_counts, uint32_t slots) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t lat_vecs = lat_words >> 2;
+  const auto* ls4 = reinterpret_cast<const float4*>(lat_src);
+  auto* ld4 = reinterpret_cast<float4*>(lat_dst);
+  for (uint32_t i = tid; i < lat_vecs; i += stride) {
+    ld4[i] = ls4[i];
+  }
+  for (uint32_t i = (lat_vecs << 2) + tid; i < lat_words; i += stride) {
+    lat_dst[i] = lat_src[i];
+  }
+  for (uint32_t i = tid; i < slots; i += stride) {
+    const int32_t id = ids_src[i];
+    const float w = w_src[i];
+    if (route_counts && id >= 0) {
+      atomicAdd(&route_counts[id], 1u);
+    }
+    const int32_t local = id >= 0 ? hot_map[id] : -1;
+    if (local >= 0) {
+      core_ids[i] = local;
+      core_w[i] = w;
+      halo_ids[i] = -1;
+      halo_w[i] = 0.0f;
+    } else {
+      core_ids[i] = -1;
+      core_w[i] = 0.0f;
+      halo_ids[i] = id;
+      halo_w[i] = w;
+    }
+  }
+}
+
+}  // namespace
+
 int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
                    uint64_t b_bytes, hipStream_t stream) {
   if (a_bytes + b_bytes == 0)
@@ -5206,6 +5364,102 @@ int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
   ReadAheadKernel<<<kReadAheadBlocks, 256, 0, stream>>>(
       static_cast<const uint32_t*>(a), a_bytes / kReadAheadLine,
       static_cast<const uint32_t*>(b), b_bytes / kReadAheadLine, nullptr);
+  return Status();
+}
+
+int hy4_peer_copy_bytes(const void* src, void* dst, uint64_t bytes,
+                        hipStream_t stream) {
+  if (bytes == 0)
+    return 0;
+  const uint64_t vecs = (bytes + 15) >> 4;
+  uint32_t blocks = static_cast<uint32_t>((vecs + 255) / 256);
+  if (blocks == 0)
+    blocks = 1;
+  if (blocks > 64)
+    blocks = 64;
+  PeerCopyBytesKernel<<<blocks, 256, 0, stream>>>(
+      static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), bytes);
+  return Status();
+}
+
+int hy4_peer_copy_moe_in(const float* lat_src, float* lat_dst,
+                         uint32_t lat_floats, const int32_t* ids_src,
+                         int32_t* ids_dst, const float* w_src, float* w_dst,
+                         uint32_t slots, hipStream_t stream) {
+  const uint32_t work = (lat_floats >> 2) > slots ? (lat_floats >> 2) : slots;
+  uint32_t blocks = (work + 255) / 256;
+  if (blocks == 0)
+    blocks = 1;
+  if (blocks > 32)
+    blocks = 32;
+  PeerCopyMoeInKernel<<<blocks, 256, 0, stream>>>(
+      lat_src, lat_dst, lat_floats, ids_src, ids_dst, w_src, w_dst, slots);
+  return Status();
+}
+
+int hy4_peer_copy_moe_in_f16(const float* lat_src, uint16_t* lat_dst_half,
+                             uint32_t lat_floats, const int32_t* ids_src,
+                             int32_t* ids_dst, const float* w_src, float* w_dst,
+                             uint32_t slots, hipStream_t stream) {
+  const uint32_t work = (lat_floats >> 2) > slots ? (lat_floats >> 2) : slots;
+  uint32_t blocks = (work + 255) / 256;
+  if (blocks == 0)
+    blocks = 1;
+  if (blocks > 64)
+    blocks = 64;
+  PeerCopyMoeInF16Kernel<<<blocks, 256, 0, stream>>>(
+      lat_src, reinterpret_cast<_Float16*>(lat_dst_half), lat_floats, ids_src,
+      ids_dst, w_src, w_dst, slots);
+  return Status();
+}
+
+int hy4_split_route_peer_copy(const float* lat_src, float* lat_dst,
+                              uint32_t lat_words, const int32_t* ids_src,
+                              const float* w_src, const int32_t* hot_map,
+                              int32_t* core_ids, float* core_w,
+                              int32_t* halo_ids, float* halo_w,
+                              uint32_t* route_counts, uint32_t slots,
+                              hipStream_t stream) {
+  const uint32_t work = (lat_words >> 2) > slots ? (lat_words >> 2) : slots;
+  uint32_t blocks = (work + 255) / 256;
+  if (blocks == 0)
+    blocks = 1;
+  if (blocks > 64)
+    blocks = 64;
+  SplitRoutePeerCopyKernel<<<blocks, 256, 0, stream>>>(
+      lat_src, lat_dst, lat_words, ids_src, w_src, hot_map, core_ids, core_w,
+      halo_ids, halo_w, route_counts, slots);
+  return Status();
+}
+
+int hy4_sum_slots_masked(const float* y, const int32_t* ids, float* out,
+                         uint32_t n, uint32_t k, uint32_t dim,
+                         hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  SumSlotsMasked<<<dim3(Blocks(dim, 64), n), kBlock, 0, stream>>>(y, ids, out,
+                                                                  k, dim);
+  return Status();
+}
+
+int hy4_sum_slots_masked_half(const float* y, const int32_t* ids,
+                              uint16_t* out_half, uint32_t n, uint32_t k,
+                              uint32_t dim, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  SumSlotsMaskedHalf<<<dim3(Blocks(dim, 64), n), kBlock, 0, stream>>>(
+      y, ids, reinterpret_cast<_Float16*>(out_half), k, dim);
+  return Status();
+}
+
+int hy4_add_half(const uint16_t* a, const uint16_t* b, uint16_t* out,
+                 uint64_t count, hipStream_t stream) {
+  if (count == 0)
+    return 0;
+  AddHalf<<<Blocks(count), kBlock, 0, stream>>>(
+      reinterpret_cast<const _Float16*>(a),
+      reinterpret_cast<const _Float16*>(b), reinterpret_cast<_Float16*>(out),
+      count);
   return Status();
 }
 
