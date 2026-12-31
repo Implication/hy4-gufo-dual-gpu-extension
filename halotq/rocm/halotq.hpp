@@ -79,7 +79,7 @@ struct HaloTqScratch {
     const HaloTqWeights& down_w, const float* latent, const std::int32_t* ids,
     const float* route_w, float limit, std::uint32_t n, std::uint32_t used,
     float* ffn_a, float* ffn_b, float* out_slots, const HaloTqScratch& scratch,
-    hipStream_t stream);
+    hipStream_t stream, bool skip_zero_invalid = false);
 
 /// Batched dense projection writing pre-sigmoided FP16 outputs
 /// `y_sig_f16[row, col] = half(sigmoid((W @ x)[row, col]))` for V=1 StepBits=5
@@ -104,7 +104,8 @@ struct HaloTqScratch {
     const std::int32_t* d_tiles, std::uint32_t max_tiles, const float* route_w,
     float limit, std::uint32_t n, std::uint32_t used, float* ffn_a,
     float* ffn_b, float* out_slots, const HaloTqScratch& scratch,
-    hipStream_t stream, __half* out_sum_f16 = nullptr);
+    hipStream_t stream, __half* out_sum_f16 = nullptr,
+    const std::int32_t* mask_ids = nullptr);
 
 }  // namespace gufo::models::hy4_flash::halotq::rocm
 

@@ -3802,6 +3802,7 @@ __global__ void ZeroOutIfSkippedSlotsHalfKernel(
 // out_sum [n][dim] (dim % 8 == 0). Deterministic slot-0..used-1 FP32 sum.
 __global__ void HaloTqSumSlotsHalfKernel(const __half* __restrict__ slots_f16,
                                          __half* __restrict__ out_f16,
+                                         const std::int32_t* __restrict__ mask_ids,
                                          std::uint32_t used,
                                          std::uint32_t dim_vec8) {
   const std::uint32_t t = blockIdx.y;
@@ -3810,9 +3811,13 @@ __global__ void HaloTqSumSlotsHalfKernel(const __half* __restrict__ slots_f16,
     return;
   const auto* src = reinterpret_cast<const uint4*>(slots_f16) +
                     static_cast<std::size_t>(t) * used * dim_vec8 + c8;
+  const std::int32_t* row_ids =
+      mask_ids ? mask_ids + static_cast<std::size_t>(t) * used : nullptr;
   float a0 = 0.0F, a1 = 0.0F, a2 = 0.0F, a3 = 0.0F;
   float a4 = 0.0F, a5 = 0.0F, a6 = 0.0F, a7 = 0.0F;
   for (std::uint32_t s = 0; s < used; ++s) {
+    if (row_ids && row_ids[s] < 0)
+      continue;
     const uint4 v = src[static_cast<std::size_t>(s) * dim_vec8];
     const float2 p0 = __half22float2(__builtin_bit_cast(__half2, v.x));
     const float2 p1 = __half22float2(__builtin_bit_cast(__half2, v.y));
@@ -3989,7 +3994,8 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                      const std::int32_t* ids, const float* route_w, float limit,
                      std::uint32_t n, std::uint32_t used, float* ffn_a,
                      float* ffn_b, float* out_slots,
-                     const HaloTqScratch& scratch, hipStream_t stream) {
+                     const HaloTqScratch& scratch, hipStream_t stream,
+                     bool skip_zero_invalid) {
   if (n == 0 || used == 0 || !ffn_a || gate_w.experts == 0 ||
       gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
       gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
@@ -4013,7 +4019,8 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
         scratch.xq + (scratch.xq_words - kMoeVerifyTableWords));
     GroupVerifySlotsKernel<<<1, 256, 0, stream>>>(
         ids, static_cast<int>(slots), static_cast<int>(gate_w.experts),
-        max_group, tbl, out_slots, static_cast<int>(down_w.out));
+        max_group, tbl, skip_zero_invalid ? nullptr : out_slots,
+        static_cast<int>(down_w.out));
     if (hipGetLastError() != hipSuccess) return false;
 
     if (use_sudot4_n2) {
@@ -4167,7 +4174,8 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                       const float* route_w, float limit, std::uint32_t n,
                       std::uint32_t used, float* ffn_a, float* ffn_b,
                       float* out_slots, const HaloTqScratch& scratch,
-                      hipStream_t stream, __half* out_sum_f16) {
+                      hipStream_t stream, __half* out_sum_f16,
+                      const std::int32_t* mask_ids) {
   if (n == 0 || used == 0 || max_tiles == 0 || gate_w.experts == 0 ||
       gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
       gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
@@ -4175,17 +4183,19 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
   const std::uint32_t slots = n * used;
   const bool half_slots = (out_sum_f16 != nullptr) && ((down_w.out % 8U) == 0U);
   // Guard skipped slots (invalid expert IDs filtered out by routed_plan_kernel)
-  // with zero cost when all slots are valid.
-  if (half_slots) {
-    ZeroOutIfSkippedSlotsHalfKernel<<<160, 256, 0, stream>>>(
-        d_bounds, static_cast<int>(down_w.experts), static_cast<int>(slots),
-        reinterpret_cast<__half*>(out_slots), static_cast<int>(down_w.out));
-  } else {
-    ZeroOutIfSkippedSlotsKernel<<<160, 256, 0, stream>>>(
-        d_bounds, static_cast<int>(down_w.experts), static_cast<int>(slots),
-        out_slots, static_cast<int>(down_w.out));
+  // with zero cost when all slots are valid or when mask_ids skips them in sum.
+  if (!(half_slots && mask_ids != nullptr)) {
+    if (half_slots) {
+      ZeroOutIfSkippedSlotsHalfKernel<<<160, 256, 0, stream>>>(
+          d_bounds, static_cast<int>(down_w.experts), static_cast<int>(slots),
+          reinterpret_cast<__half*>(out_slots), static_cast<int>(down_w.out));
+    } else {
+      ZeroOutIfSkippedSlotsKernel<<<160, 256, 0, stream>>>(
+          d_bounds, static_cast<int>(down_w.experts), static_cast<int>(slots),
+          out_slots, static_cast<int>(down_w.out));
+    }
+    if (hipGetLastError() != hipSuccess) return false;
   }
-  if (hipGetLastError() != hipSuccess) return false;
   if (!HaloTqQuantizeInput(nullptr, latent_f16, n, gate_w.in, scratch, stream))
     return false;
 
@@ -4274,7 +4284,7 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
         dim_vec8 <= 256U ? ((dim_vec8 + 31U) & ~31U) : 256U;
     const std::uint32_t gx = (dim_vec8 + blk - 1U) / blk;
     HaloTqSumSlotsHalfKernel<<<dim3(gx, n), blk, 0, stream>>>(
-        reinterpret_cast<const __half*>(out_slots), out_sum_f16, used,
+        reinterpret_cast<const __half*>(out_slots), out_sum_f16, mask_ids, used,
         dim_vec8);
   }
   return hipGetLastError() == hipSuccess;

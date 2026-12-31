@@ -2564,7 +2564,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
               l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
               m.halo_latent_, m.halo_ids_, m.halo_route_w_, c.swiglu_clamp[il],
               n, used, m.halo_ffn_a_, m.halo_ffn_b_, m.halo_ffn_c_,
-              m.halo_halotq_scratch_, hst)) {
+              m.halo_halotq_scratch_, hst, use_hot)) {
         (void)hipSetDevice(m.core_dev_);
         return Fail(error, "hy4: Halo HaloTQ routed decode failed");
       }
@@ -2611,7 +2611,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                 l.hot_gate_exps.halotq, l.hot_up_exps.halotq,
                 l.hot_down_exps.halotq, s.latent, m.core_hot_ids_,
                 m.core_hot_w_, c.swiglu_clamp[il], n, used, s.ffn_a, s.ffn_b,
-                s.ffn_c, *ex.halotq_scratch, st))
+                s.ffn_c, *ex.halotq_scratch, st, true))
           return Fail(error, "hy4: core HaloTQ hot decode failed");
         core_exp_out = s.ffn_c;
       } else {
@@ -2722,13 +2722,17 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hy4_f16_routed_plan_gpu(m.halo_ids_, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, hst));
     auto* hmid = reinterpret_cast<std::uint16_t*>(m.halo_ffn_c_);
+    auto* halo_moe_half = reinterpret_cast<std::uint16_t*>(m.halo_moe_);
+    auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
     if (is_halotq_exps) {
       if (!halotq::rocm::HaloTqMoePrefill(
               l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
               reinterpret_cast<const __half*>(halo_lat_half), d_rows, d_bounds,
               d_tiles, max_tiles, m.halo_route_w_, c.swiglu_clamp[il], n, used,
               m.halo_ffn_a_, m.halo_ffn_c_, m.halo_ffn_a_,
-              m.halo_halotq_scratch_, hst, nullptr)) {
+              m.halo_halotq_scratch_, hst,
+              reinterpret_cast<__half*>(halo_moe_half),
+              use_hot ? m.halo_ids_ : nullptr)) {
         (void)hipSetDevice(m.core_dev_);
         return Fail(error, "hy4: Halo HaloTQ routed prefill failed");
       }
@@ -2742,16 +2746,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                ExpertBytes(l.down_exps), hmid, 1, d_rows,
                                d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
                                m.halo_ffn_a_, c.n_latent, f, hst));
-    }
-    auto* halo_moe_half = reinterpret_cast<std::uint16_t*>(m.halo_moe_);
-    auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
-    if (use_hot) {
-      HY4_CHECK(hy4_sum_slots_masked_half(m.halo_ffn_a_, m.halo_ids_,
-                                          halo_moe_half, n, used, c.n_latent,
-                                          hst));
-    } else {
-      HY4_CHECK(hy4_sum_slots_half(m.halo_ffn_a_, halo_moe_half, n, used,
-                                   c.n_latent, hst));
+      if (use_hot) {
+        HY4_CHECK(hy4_sum_slots_masked_half(m.halo_ffn_a_, m.halo_ids_,
+                                            halo_moe_half, n, used, c.n_latent,
+                                            hst));
+      } else {
+        HY4_CHECK(hy4_sum_slots_half(m.halo_ffn_a_, halo_moe_half, n, used,
+                                     c.n_latent, hst));
+      }
     }
     HY4_CHECK(hy4_peer_copy_bytes(
         halo_moe_half, moe_half,
@@ -2790,7 +2792,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                 reinterpret_cast<const __half*>(latent_half), c_rows, c_bounds,
                 c_tiles, c_max_tiles, m.core_hot_w_, c.swiglu_clamp[il], n,
                 used, s.ffn_a, s.ffn_c, s.ffn_a, *ex.halotq_scratch, st,
-                nullptr))
+                reinterpret_cast<__half*>(hot_moe_half), m.core_hot_ids_))
           return Fail(error, "hy4: core HaloTQ hot prefill failed");
       } else {
         HY4_CHECK(hy4_f16_routed_mixed(
@@ -2804,10 +2806,10 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                  ffn_half, 1, c_rows, c_bounds, c_tiles,
                                  c_max_tiles, nullptr, 0.0f, s.ffn_a,
                                  c.n_latent, f, st));
+        HY4_CHECK(hy4_sum_slots_masked_half(s.ffn_a, m.core_hot_ids_,
+                                            hot_moe_half, n, used, c.n_latent,
+                                            st));
       }
-      HY4_CHECK(hy4_sum_slots_masked_half(s.ffn_a, m.core_hot_ids_,
-                                          hot_moe_half, n, used, c.n_latent,
-                                          st));
     }
 
     // Join Halo's FP16 routed output, add R9700's hot-expert output, and project up!
