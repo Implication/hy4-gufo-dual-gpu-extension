@@ -1,246 +1,58 @@
-# Hy4.1 Flash and Hy4 Flash for Gufo
+# Hy4.1 Flash Dual-GPU Extension for Gufo
 
-A [Gufo](https://github.com/gufo-org/gufo) extension that runs Tencent's
-[Hy4.1 Flash](https://huggingface.co/tencent/Hy4.1-flash) and
-[Hy4 Flash](https://huggingface.co/tencent/Hy4-flash) (`hy_v4_flash`) on AMD
-Strix Halo (`gfx1151`), Linux x86-64.
+An opt-in **dual-GPU fork** of [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension) (`v0.7.0`) for running [Tencent Hy4.1 Flash](https://huggingface.co/tencent/Hy4.1-flash) (`220B` MoE + `DFly2.1` drafter + optional vision) across a discrete AMD GPU (`gfx1201` RDNA 4, or `gfx11` RDNA 3) paired with an AMD Strix Halo APU (`gfx1151`, 128 GiB UMA).
 
-It serves chat, reasoning, tool calls and images, keeps a prompt cache in RAM
-and on disk, decodes concurrent requests together, and drafts with DFly2 and
-DFly2.1. It is experimental.
+Single-GPU Strix Halo behavior is unchanged when `HY4_DUAL_GPU` is unset or `0`. For single-GPU usage, design docs, and release benchmarks, see the upstream repository: **[franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension)**.
 
-- [Install](#install)
-- [Hy4.1 Flash](#hy41-flash): [models](#models), [download](#download), [serve](#serve)
-- [Options](#options)
-- [Hy4 Flash](#hy4-flash)
-- [Build with Gufo](#build-with-gufo)
+---
 
-More: [dual-GPU guide](docs/DUAL_GPU.md), [benchmarks](docs/BENCHMARKS.md),
-[quality](docs/QUALITY.md), [experiments](docs/EXPERIMENTS.md),
-[design](docs/PLAN.md) and [changelog](CHANGELOG.md).
+## Credits & Upstream
 
-Upstream maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
-
-## Dual-GPU Mode (RDNA 4 / RDNA 3 eGPU + Strix Halo)
-
-This fork extends [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension) (`v0.7.0`) with an opt-in
-**dual-GPU execution path** (`HY4_DUAL_GPU=1`) pairing a discrete AMD GPU
-(tested on **Radeon AI PRO R9700 `gfx1201`**, compatible with **RX 9070 / 9070 XT**
-and any RDNA 4 `gfx1201` eGPU/PCIe card, plus a 3-line guide for **RDNA 3**
-cards) with an AMD Strix Halo APU (`gfx1151`, 128 GiB UMA). USB4 and OCuLink
-perform nearly identically on `Hy4.1-flash` because LatentMoE compresses
-inter-GPU transfers to `1536` dims (`~1.5–2%` decode overhead).
-
-- **Fat-binary RDNA 4 (`gfx1201`) ports:** FP16/BF16 WMMA (`hy4_f16_mm`,
-  `hy4_kernels`), HaloTQ INT8 WMMA (`halotq.hip.cpp`), and BF16 WMMA sparse
-  indexer (`IndexerScoreWmmaGfx12`).
-- **Intra-layer hot-expert splitting:** caches top-K Zipfian experts per layer
-  plus the always-active core, KV cache, and `DFly2.1` drafter on the discrete
-  GPU while Strix Halo runs cold MoE experts concurrently.
-- **Halo-hosted vision sidecar:** runs `mmproj-Hy4.1-flash-BF16.gguf` on Strix
-  Halo (`gfx1151`, zero discrete-GPU VRAM cost) and stages embeddings to the
-  core GPU.
-- **Headline results (`Hy4.1-flash-HaloTQ-v4` 4.0 bpw + `DFly2.1`, `256K` ctx,
-  `hot=112`):** `35.6 s` cold load, **`1,611.8 tok/s`** cold prefill (`40.9K`),
-  **`60.9 tok/s`** decode at `51.8%` draft acceptance (`56.3 tok/s` on Rust
-  code at `71.5%` draft acc), and clean `512K` context support (`hot=76`).
-
-See [docs/DUAL_GPU.md](docs/DUAL_GPU.md) for the full setup guide, architecture
-diagrams, chronological timeline, separated benchmarks, opt-in flags,
-terminology encyclopedia, RDNA 3 adaptation guide, and roadmap.
-
-```sh
-# Option 1: Build the self-contained image (Gufo minimal Nix runtime, no Ubuntu base)
-podman build -t hy4-dual-gpu .
-
-# Option 2: Install directly into an existing Gufo environment
-gufo extension install https://github.com/Implication/hy4-gufo-dual-gpu-extension --yes
-```
-
-### Credits & Upstream
-
-This repository builds directly on the work of the upstream projects and
-open-weight releases that made these results possible:
+All core engine architecture, kernels, tokenizer/chat-template handling, and HaloTQ quantization come from upstream:
 
 - **Original Extension & HaloTQ:** [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension) (`v0.7.0`) and [HaloTQ](https://github.com/franzmoca/HaloTQ) by Francesco Moca ([@franzmoca](https://github.com/franzmoca))
-- **Runtime:** [Gufo](https://github.com/gufo-org/gufo) (`gufo-org/gufo`)
+- **Inference Runtime:** [Gufo](https://github.com/gufo-org/gufo) (`gufo-org/gufo`)
 - **Base Model & Drafter:** [Tencent Hy4.1 Flash](https://huggingface.co/tencent/Hy4.1-flash) and `DFly2.1`
 - **Model Weights & Sidecars Benchmarked:**
   - [Tsuru93/Hy4.1-flash-HaloTQ-v4](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) (`4.0 bpw` HaloTQ pack)
   - [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) (`Q4_K_M` GGUF + FP8 Engram)
   - [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`mmproj-Hy4.1-flash-BF16.gguf` vision sidecar)
 
-## Install (Upstream)
+---
+
+## What This Fork Adds
+
+Everything below is gated behind `HY4_DUAL_GPU=1` (and individual `HY4_DUAL_*` env vars):
+
+1. **RDNA 4 (`gfx1201`) Fat-Binary Support (`extension.cmake`):** Compiles core HIP/MMQ and HaloTQ targets for `gfx1151;gfx1201`, keeping RDNA 3-only targets (`exl3`, `hy4_vision`) in `gufo_hy4flash_gfx11`.
+2. **RDNA 4 WMMA Kernel Ports:** Ports FP16/BF16 WMMA (`hy4_f16_mm.hip.cpp`, `hy4_kernels.hip.cpp`), HaloTQ INT8 WMMA (`halotq/rocm/halotq.hip.cpp`), and the `kpool` sparse indexer (`IndexerScoreWmmaGfx12`, BF16 WMMA) to `gfx1201`.
+3. **Intra-Layer Hot-Expert Splitting:** Places the always-active core, KV/indexer, `DFly2.1` drafter, and top-K Zipfian hot experts per layer on the discrete GPU (`core_dev_`) while Strix Halo (`halo_dev_`) runs the remaining cold MoE experts concurrently via a 64-slot cross-GPU event ring.
+4. **Halo-Hosted Vision Sidecar (`runtime/hy4_vision.cpp`):** Runs `mmproj-Hy4.1-flash-BF16.gguf` on `halo_dev_` (`gfx1151`, zero discrete-GPU VRAM cost) and stages encoded image embeddings to `core_dev_` via pinned host memory.
+5. **Minimal `Containerfile`:** Builds directly on `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` (Gufo's minimal Nix runtime—no Ubuntu base layer). *(Native `nix build` outside the container has not been tested on this fork.)*
+
+---
+
+## Hardware & Headline Results
+
+Tested on **Radeon AI PRO R9700 (`gfx1201`, 32 GiB, 220 W cap) + AMD Strix Halo (`gfx1151`, 128 GiB UMA)** over **USB4**. Should also work on **RX 9070 / 9070 XT** (`gfx1201`, with lower `HY4_DUAL_HOT_EXPERTS`) and any RDNA 4 eGPU/PCIe card, plus a 4-step guide in [docs/DUAL_GPU.md](docs/DUAL_GPU.md#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series) for **RDNA 3** (`gfx1100` / RX 7900 series). Because LatentMoE compresses routed activations to `1536` dims, **USB4 vs. OCuLink barely matters** (`~1.5–2%` decode overhead).
+
+| Setup (`Hy4.1-flash` + `DFly2.1` + Vision) | Ctx | Load | `40.9K` Cold Prefill | `40.9K` Decode (`~45–52%` draft acc) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| Upstream Single-Halo Gufo (`Q4_K_M`, `M1`) | 16K | `18 s` | `884.3 t/s` *(4K)* | `28.6–31.5 t/s` | Baseline |
+| Dual-GPU `Q4_K_M` (`hot=72`, BF16 WMMA indexer) | 256K | `64.3 s` | `1,248.0 t/s` | `40.0 t/s` | `57.4 t/s` med live coding at `192K–210K` (`87.2%` draft acc) |
+| **Dual-GPU HaloTQ-v4 (`4.0 bpw`, `hot=112`)** | **256K** | **`35.6 s`** | **`1,611.8 t/s`** | **`60.9 t/s`** | `56.3 t/s` Rust code (`71.5%` draft acc), `0` GPU faults |
+| Dual-GPU HaloTQ-v4 (`4.0 bpw`, `hot=76`) | 512K | `46.9 s` | `1,242.1 t/s` | `45.9 t/s` | Verified `524,288` context (`29.7 GiB` core VRAM) |
+
+---
+
+## Quick Start
 
 ```sh
-gufo extension install hy4flash        # the newest release in Gufo's registry
-gufo extension install https://github.com/franzmoca/hy4-gufo-extension@v0.7.0 --yes
+# Option 1: Build the self-contained image (minimal gufo-runtime base)
+podman build -t hy4-dual-gpu .
+
+# Option 2: Install into an existing Gufo environment
+gufo extension install https://github.com/Implication/hy4-gufo-dual-gpu-extension --yes
 ```
 
-This builds the extension against the Gufo you run, which must offer extension
-API 0.3.93 or a later 0.3 revision; Gufo v0.44.0 (0.3.122) and v0.45.0 do. A
-module loads only into the exact build it was compiled for: after a Gufo or
-container update, run `gufo extension update`.
-
-In a container, mount a volume at `/home/gufo/.local/share/gufo/extensions` so
-installed modules survive restarts.
-
-## Hy4.1 Flash
-
-### Models
-
-| Format | Repository | In memory | Download |
-| --- | --- | ---: | ---: |
-| [HaloTQ](https://github.com/franzmoca/HaloTQ) 4.0bpw (needs extension 0.7.0) | [Tsuru93/Hy4.1-flash-HaloTQ-v4](https://huggingface.co/Tsuru93/Hy4.1-flash-HaloTQ-v4) | 75.4 GiB | 137 GiB, with drafter and vision |
-| EXL3 4.0bpw | [Xylolabs/Hy4.1-flash-EXL3-4.0bpw](https://huggingface.co/Xylolabs/Hy4.1-flash-EXL3-4.0bpw) | 74.9 GiB | 107 GiB |
-| GGUF `Q4_K_M` | [AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | 90.9 GiB | 157 GiB |
-
-[HaloTQ](https://github.com/franzmoca/HaloTQ) is a weight format made for Strix
-Halo, and the fastest of the three. It is closer to the original model than
-`Q4_K_M` and about level with EXL3
-([quality comparison](https://github.com/franzmoca/HaloTQ/blob/main/benchmarks/hy4.1-flash.md)).
-In tok/s after 4,096 tokens of context
-([all results](docs/hy4.1-flash/BENCHMARKS.md)):
-
-| Format | Prefill | Decode | With DFly2.1, prose | With DFly2.1, copying text |
-| --- | ---: | ---: | ---: | ---: |
-| HaloTQ 4.0bpw | 926 | 25.2 | 34.5 | 111.4 |
-| EXL3 4.0bpw | 804 | 23.8 | 32.4 | 95.4 |
-| `Q4_K_M` | 889 | 20.6 | 28.7 | 91.2 |
-
-Each download includes the Engram table (31 to 59 GiB), which stays on disk and
-is read while serving, so keep the model on a fast SSD.
-
-Two optional files work with every format:
-
-| File | Repository | For |
-| --- | --- | --- |
-| DFly2.1 drafter, `model-00132-of-00132.safetensors` | [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) | faster replies, about 0.7 GiB in memory |
-| Vision sidecar, `mmproj-Hy4.1-flash-BF16.gguf` | [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) | images |
-
-### Download
-
-`hf` comes with `pip install -U huggingface_hub`.
-
-**HaloTQ**, with its drafter and vision sidecar:
-
-```sh
-hf download Tsuru93/Hy4.1-flash-HaloTQ-v4 --local-dir Hy4.1-flash-HaloTQ-v4
-```
-
-Keep the folders as they are: the model in `4.0bpw/` looks for the Engram table
-in `engram/` beside it. That table (59 GiB) is the second shard of AngelSlim's
-`Q4_K_M`. If you already have it, add `--exclude "engram/*"` and set
-`engram_gguf` in `4.0bpw/halotq.json` to the shard's path.
-
-**EXL3** or **`Q4_K_M`**, then the drafter and the vision sidecar:
-
-```sh
-hf download Xylolabs/Hy4.1-flash-EXL3-4.0bpw --local-dir Hy4.1-flash-EXL3-4.0bpw
-hf download AngelSlim/Hy4.1-flash-GGUF --include "Hy4.1-flash-Q4_K_M-*" --local-dir Hy4.1-flash-GGUF
-
-hf download tencent/Hy4.1-flash model-00132-of-00132.safetensors --local-dir Hy4.1-flash-DFly2.1
-hf download Xylolabs/Hy4.1-flash-GGUF mmproj-Hy4.1-flash-BF16.gguf --local-dir Hy4.1-flash-vision
-```
-
-Keep both `Q4_K_M` shards in one directory; the second is the Engram table.
-
-### Serve
-
-```sh
-# HaloTQ
-gufo serve llm -m Hy4.1-flash-HaloTQ-v4/4.0bpw \
-  --mmproj Hy4.1-flash-HaloTQ-v4/vision/mmproj-Hy4.1-flash-BF16.gguf \
-  --dfly-model Hy4.1-flash-HaloTQ-v4/drafter/Hy4.1-flash-DFly2.1.safetensors
-
-# EXL3
-gufo serve llm -m Hy4.1-flash-EXL3-4.0bpw \
-  --mmproj Hy4.1-flash-vision/mmproj-Hy4.1-flash-BF16.gguf \
-  --dfly-model Hy4.1-flash-DFly2.1/model-00132-of-00132.safetensors
-
-# Q4_K_M
-gufo serve llm -m Hy4.1-flash-GGUF/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf \
-  --mmproj Hy4.1-flash-vision/mmproj-Hy4.1-flash-BF16.gguf \
-  --dfly-model Hy4.1-flash-DFly2.1/model-00132-of-00132.safetensors
-```
-
-## Options
-
-- **Context:** 32,768 tokens per session unless `--context` says otherwise. The
-  model's full 1,048,576 tokens fit on a 128 GB Strix Halo beside the drafter
-  and vision.
-- **Drafter:** `--dfly-model` takes the safetensors file or its directory.
-  DFly2 and DFly2.1 draft up to 7 tokens and stop when their confidence head
-  expects a rejection. `--dfly-draft-tokens` lowers the limit.
-- **Images:** without `--mmproj`, a single `mmproj*.gguf` beside the model is
-  used. An image takes (h/32)·(w/32 + 1) tokens after resizing to 4K to 4M
-  pixels (`detail: low`: at most 512²), so a 2048² image takes 4,160.
-- **Seeds:** with a BF16 LM head (HaloTQ and the AngelSlim GGUFs), decoding
-  computes only the head rows that can win. A fixed `seed` is repeatable but
-  gives another reply than the full head; `HY4_HEAD_SCREEN=0` restores that
-  one, about 2 to 5% slower.
-- **EXL3:** trellis widths of 2 to 8 bits load.
-
-## Hy4 Flash
-
-The previous model has the same architecture. Its drafters and vision sidecar
-don't work with Hy4.1 Flash, nor the other way round.
-
-| Format | Repository | In memory | Engram table |
-| --- | --- | ---: | --- |
-| EXL3 `sc_4.00bpw` | [turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3) | 76.1 GiB | 8-bit EXL3 |
-
-| Drafter | Repository | In memory |
-| --- | --- | ---: |
-| `DFly2-B6` | [AngelSlim/Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6) | 2.0 GiB |
-| DFly2, `model-00148-of-00148.safetensors` | [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) | 0.85 GiB |
-
-Images need `mmproj-Hy4-flash-BF16.gguf` from
-[Xylolabs/Hy4-flash-GGUF](https://huggingface.co/Xylolabs/Hy4-flash-GGUF).
-
-```sh
-gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
-  --mmproj mmproj-Hy4-flash-BF16.gguf \
-  --dfly-model /path/to/dfly2-b6
-```
-
-`DFly2-B6` adapts its draft length, up to 5, to recent acceptance. On EXL3 with
-3 or more simultaneous users, leave it out: it was
-[slower than decoding without it](docs/hy4-flash/BENCHMARKS.md#multiple-users-dfly2-b6)
-in 0.6.0 and has not been measured since.
-
-### Earlier tested builds
-
-These GGUFs were tested with earlier releases and are still supported, but have
-not been tested again since. Their speeds are from the 0.4.0 comparison, for one
-user without a drafter.
-
-| Build | In memory | Prefill `pp2048` | Decode | Notes |
-| --- | ---: | ---: | ---: | --- |
-| [Xylolabs `Q4_K_M`](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) | 91.1 GiB | 909 tok/s | 18.7 tok/s | the first target build; FP8 Engram |
-| [AngelSlim `Q4_K_M`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) | 90.8 GiB | not measured | not measured | BF16 LM head; its extra draft layer stays on disk |
-| [bartowski `Q4_K_L`](https://huggingface.co/bartowski/Hy4-flash-GGUF) | 98.7 GiB | 911 tok/s | 18.8 tok/s | imatrix, `Q5_0` Engram |
-
-[Benchmarks](docs/BENCHMARKS.md) compares them with EXL3 and the drafters, and
-[quality](docs/QUALITY.md) has their perplexity. bartowski's `Q5_0` Engram table
-costs 1 to 7% perplexity. To use Xylolabs' FP8 table instead, for no extra
-memory:
-
-```sh
-python3 tools/engram_split.py Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-  Hy4-flash-Q4_K_L-00002-of-00005.gguf --shard 2 --of 5
-```
-
-## Build with Gufo
-
-```sh
-nix build                    # Gufo with this extension: ./result/bin/gufo
-./result/bin/gufo diagnose --section extensions
-```
-
-Without Nix, from a Gufo checkout at the revision pinned in `flake.lock`:
-
-```sh
-cmake --preset release -DGUFO_EXTENSION_DIRS=/path/to/hy4-gufo-extension
-cmake --build --preset release --parallel 4
-```
+Full setup instructions, `podman run` launch command, opt-in env vars, chronological engineering timeline, separated benchmarks, RDNA 3 adaptation guide, terminology encyclopedia, and roadmap live in **[docs/DUAL_GPU.md](docs/DUAL_GPU.md)**.
