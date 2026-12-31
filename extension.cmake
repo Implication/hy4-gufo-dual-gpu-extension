@@ -63,7 +63,6 @@ if(ENGINE_ENABLE_HIP)
   # so the core HIP kernels can compile fat binaries for both gfx1151 and gfx1201.
   set(HY4FLASH_GFX11_SOURCES
     ${GUFO_EXTENSION_BUILD_ROOT}/exl3/rocm/exl3.hip.cpp
-    ${GUFO_EXTENSION_BUILD_ROOT}/halotq/rocm/halotq.hip.cpp
     ${HY4FLASH_ROCM_DIR}/hy4_vision.hip.cpp)
   add_library(gufo_hy4flash_gfx11 STATIC ${HY4FLASH_GFX11_SOURCES})
   set_source_files_properties(${HY4FLASH_GFX11_SOURCES} PROPERTIES LANGUAGE HIP)
@@ -104,6 +103,7 @@ gufo_extension_target(
 if(TARGET gufo_hy4flash_hip)
   gufo_extension_hip_sources(gufo_hy4flash_hip
     SOURCES
+      halotq/rocm/halotq.hip.cpp
       kernels/rocm/hy4_f16_mm.hip.cpp
       kernels/rocm/hy4_gemv.hip.cpp
       kernels/rocm/hy4_kernels.hip.cpp

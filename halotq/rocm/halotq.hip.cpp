@@ -24,8 +24,39 @@ using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+using i32x2 = __attribute__((__vector_size__(8))) int;
 using i32x4 = __attribute__((__vector_size__(16))) int;
 using i32x8 = __attribute__((__vector_size__(32))) int;
+
+#if defined(__GFX12__)
+using WmmaInt8Frag = i32x2;
+__device__ __forceinline__ constexpr int WmmaRow(int e, int half) {
+  return 8 * half + e;
+}
+__device__ __forceinline__ WmmaInt8Frag LoadWmmaFrag(const void* p16,
+                                                     int half) {
+  return *reinterpret_cast<const WmmaInt8Frag*>(
+      static_cast<const char*>(p16) + 8 * half);
+}
+__device__ __forceinline__ i32x8 WmmaIu8(WmmaInt8Frag a, WmmaInt8Frag b,
+                                         i32x8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c,
+                                                          false);
+}
+#else
+using WmmaInt8Frag = i32x4;
+__device__ __forceinline__ constexpr int WmmaRow(int e, int half) {
+  return 2 * e + half;
+}
+__device__ __forceinline__ WmmaInt8Frag LoadWmmaFrag(const void* p16,
+                                                     int /*half*/) {
+  return *reinterpret_cast<const WmmaInt8Frag*>(p16);
+}
+__device__ __forceinline__ i32x8 WmmaIu8(WmmaInt8Frag a, WmmaInt8Frag b,
+                                         i32x8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+#endif
 
 __device__ __forceinline__ u32 MadU24(u32 s, u32 a, u32 b) {
   u32 h;
@@ -331,9 +362,13 @@ __device__ __forceinline__ u32 ExtractState3W(u32 d0, u32 d1, u32 d2) {
 }
 
 __device__ __forceinline__ void LdsBarrier() {
+#if defined(__GFX12__)
+  __syncthreads();
+#else
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
 }
 
 template <int B>
@@ -1463,11 +1498,10 @@ __global__ void HaloTqVerifyWmma16TwoTileKernel(
     const std::int8_t* x_ptr = x_base + (g << 7);
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c0, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c0 = WmmaIu8(a_vec, b_vec, c0);
     }
 
     DecodeTileWithPrevToLds<V, StepBits>(
@@ -1478,16 +1512,15 @@ __global__ void HaloTqVerifyWmma16TwoTileKernel(
     i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c1, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c1 = WmmaIu8(a_vec, b_vec, c1);
     }
 
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int m = 2 * e + half;
+      const int m = WmmaRow(e, half);
       const float s =
           (m < M) ? xs[static_cast<std::size_t>(m) * n_groups + g] : 0.0F;
       acc0[e] = __builtin_fmaf(BiasedI32ToF32(c0[e]), s, acc0[e]);
@@ -1504,6 +1537,23 @@ __global__ void HaloTqVerifyWmma16TwoTileKernel(
   if (q_xq) {
     for (int base_r = 0; base_r < M; base_r += 4) {
       LdsBarrier();
+#if defined(__GFX12__)
+      if (half == (base_r >> 3)) {
+        const int e0 = base_r & 7;
+#pragma unroll
+        for (int de = 0; de < 4; ++de) {
+          const int e = e0 + de;
+          const int m = base_r + de;
+          if (m < M) {
+            const std::size_t row_off = static_cast<std::size_t>(m) * N;
+            smem.epi[de][col_local0] =
+                gate_y[row_off + col0] * Sigmoid(acc0[e] * wsc0);
+            smem.epi[de][col_local1] =
+                gate_y[row_off + col1] * Sigmoid(acc1[e] * wsc1);
+          }
+        }
+      }
+#else
       const int e0 = base_r >> 1;
 #pragma unroll
       for (int de = 0; de < 2; ++de) {
@@ -1518,6 +1568,7 @@ __global__ void HaloTqVerifyWmma16TwoTileKernel(
               gate_y[row_off + col1] * Sigmoid(acc1[e] * wsc1);
         }
       }
+#endif
       LdsBarrier();
       const int r = base_r + wave;
       if (r < M) {
@@ -1534,7 +1585,7 @@ __global__ void HaloTqVerifyWmma16TwoTileKernel(
 
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
-    const int m = 2 * e + half;
+    const int m = WmmaRow(e, half);
     if (m < M) {
       const std::size_t row_off = static_cast<std::size_t>(m) * N;
       StoreDense(acc0[e], wsc0, row_off + col0, Y_f32, Y_f16, gate_y, add);
@@ -1593,15 +1644,14 @@ __global__ void __launch_bounds__(S * 32) HaloTqVerifyWmma16SplitKKernel(
       const std::int8_t* x_ptr = x_base + (g << 7);
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
-        const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-        const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-            &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                       c, false);
+        const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+        const WmmaInt8Frag b_vec =
+            LoadWmmaFrag(&smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+        c = WmmaIu8(a_vec, b_vec, c);
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int m = 2 * e + half;
+        const int m = WmmaRow(e, half);
         const float s =
             (m < M) ? xs[static_cast<std::size_t>(m) * n_groups + g] : 0.0F;
         acc[p][e] = __builtin_fmaf(BiasedI32ToF32(c[e]), s, acc[p][e]);
@@ -1614,7 +1664,7 @@ __global__ void __launch_bounds__(S * 32) HaloTqVerifyWmma16SplitKKernel(
   for (int p = 0; p < kParts; ++p) {
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      smem.partial[wave * kParts + p][2 * e + half][l16] = acc[p][e];
+      smem.partial[wave * kParts + p][WmmaRow(e, half)][l16] = acc[p][e];
     }
   }
   __syncthreads();
@@ -1624,7 +1674,7 @@ __global__ void __launch_bounds__(S * 32) HaloTqVerifyWmma16SplitKKernel(
     const float wsc = ws[col_n];
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int m = 2 * e + half;
+      const int m = WmmaRow(e, half);
       if (m < M) {
         float tot = 0.0F;
 #pragma unroll
@@ -1724,24 +1774,24 @@ __global__ void __launch_bounds__(256, 2)
       i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
-        const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][(ks ^ (l16 & 7)) * 4]);
-        c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
-                                                        c0, false);
+        const WmmaInt8Frag b_vec =
+            LoadWmmaFrag(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+        const WmmaInt8Frag a0 =
+            LoadWmmaFrag(&lds_x[xm0][(ks ^ (l16 & 7)) * 4], half);
+        c0 = WmmaIu8(a0, b_vec, c0);
         if (has1) {
-          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][(ks ^ (l16 & 7)) * 4]);
-          c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
-                                                          c1, false);
+          const WmmaInt8Frag a1 =
+              LoadWmmaFrag(&lds_x[xm1][(ks ^ (l16 & 7)) * 4], half);
+          c1 = WmmaIu8(a1, b_vec, c1);
         }
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
-                                    s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
+                                    s_xs[t0 * 16 + WmmaRow(e, half)], acc[t0][e]);
         if (has1) {
           acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
-                                      s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
+                                      s_xs[t1 * 16 + WmmaRow(e, half)], acc[t1][e]);
         }
       }
       __builtin_amdgcn_sched_barrier(0);
@@ -1756,7 +1806,7 @@ __global__ void __launch_bounds__(256, 2)
     if (t >= live) break;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int row_m = m_block + t * 16 + 2 * e + half;
+      const int row_m = m_block + t * 16 + WmmaRow(e, half);
       if (row_m < M) {
         const std::size_t row_at = static_cast<std::size_t>(row_m) * N;
         if constexpr (OutSigmoidF16) {
@@ -1875,24 +1925,24 @@ __global__ void __launch_bounds__(512, 2)
       i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
-        const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][(ks ^ (l16 & 7)) * 4]);
-        c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
-                                                        c0, false);
+        const WmmaInt8Frag b_vec =
+            LoadWmmaFrag(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+        const WmmaInt8Frag a0 =
+            LoadWmmaFrag(&lds_x[xm0][(ks ^ (l16 & 7)) * 4], half);
+        c0 = WmmaIu8(a0, b_vec, c0);
         if (has1) {
-          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][(ks ^ (l16 & 7)) * 4]);
-          c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
-                                                          c1, false);
+          const WmmaInt8Frag a1 =
+              LoadWmmaFrag(&lds_x[xm1][(ks ^ (l16 & 7)) * 4], half);
+          c1 = WmmaIu8(a1, b_vec, c1);
         }
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
-                                    s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
+                                    s_xs[t0 * 16 + WmmaRow(e, half)], acc[t0][e]);
         if (has1) {
           acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
-                                      s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
+                                      s_xs[t1 * 16 + WmmaRow(e, half)], acc[t1][e]);
         }
       }
       __builtin_amdgcn_sched_barrier(0);
@@ -1907,7 +1957,7 @@ __global__ void __launch_bounds__(512, 2)
     if (t >= live) break;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int row_m = m_block + t * 16 + 2 * e + half;
+      const int row_m = m_block + t * 16 + WmmaRow(e, half);
       if (row_m < M) {
         const std::size_t row_at = static_cast<std::size_t>(row_m) * N;
         if constexpr (OutSigmoidF16) {
@@ -2131,24 +2181,20 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const int sw = (ks ^ (l16 & 7)) * 4;
-        const i32x4 b0 = *reinterpret_cast<const i32x4*>(&lds_w[wn0][l16][sw]);
-        const i32x4 b1 = *reinterpret_cast<const i32x4*>(&lds_w[wn1][l16][sw]);
-        const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][sw]);
-        const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][sw]);
-        c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0,
-                                                         c00, false);
-        c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1,
-                                                         c01, false);
-        c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0,
-                                                         c10, false);
-        c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1,
-                                                         c11, false);
+        const WmmaInt8Frag b0 = LoadWmmaFrag(&lds_w[wn0][l16][sw], half);
+        const WmmaInt8Frag b1 = LoadWmmaFrag(&lds_w[wn1][l16][sw], half);
+        const WmmaInt8Frag a0 = LoadWmmaFrag(&lds_x[xm0][sw], half);
+        const WmmaInt8Frag a1 = LoadWmmaFrag(&lds_x[xm1][sw], half);
+        c00 = WmmaIu8(a0, b0, c00);
+        c01 = WmmaIu8(a0, b1, c01);
+        c10 = WmmaIu8(a1, b0, c10);
+        c11 = WmmaIu8(a1, b1, c11);
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const float s0 = s_xs[(m_base + t0) * 16 + 2 * e + half];
-        const float s1 = s_xs[(m_base + t0 + 1) * 16 + 2 * e + half];
+        const float s0 = s_xs[(m_base + t0) * 16 + WmmaRow(e, half)];
+        const float s1 = s_xs[(m_base + t0 + 1) * 16 + WmmaRow(e, half)];
         acc[t0][0][e] =
             __builtin_fmaf(BiasedI32ToF32(c00[e]), s0, acc[t0][0][e]);
         acc[t0][1][e] =
@@ -2173,7 +2219,7 @@ __global__ void __launch_bounds__(512, 2)
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int row_m = m_block + (m_base + t) * 16 + 2 * e + half;
+        const int row_m = m_block + (m_base + t) * 16 + WmmaRow(e, half);
         __half* row = Y_h + static_cast<std::size_t>(row_m) * N;
         StoreHalfPair(SigmoidHalfBits(acc[t][0][e], wsc0), l16, row, col_n0);
         StoreHalfPair(SigmoidHalfBits(acc[t][1][e], wsc1), l16, row, col_n1);
@@ -2185,7 +2231,7 @@ __global__ void __launch_bounds__(512, 2)
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int row_m = m_block + (m_base + t) * 16 + 2 * e + half;
+        const int row_m = m_block + (m_base + t) * 16 + WmmaRow(e, half);
         const std::size_t base_idx = static_cast<std::size_t>(row_m) * N;
         Y_f32[base_idx + col_n0] = acc[t][0][e] * wsc0;
         Y_f32[base_idx + col_n1] = acc[t][1][e] * wsc1;
@@ -2316,26 +2362,20 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
           const int sw = (ks ^ (l16 & 7)) * 4;
-          const i32x4 b0 =
-              *reinterpret_cast<const i32x4*>(&lds_w[wn0][l16][sw]);
-          const i32x4 b1 =
-              *reinterpret_cast<const i32x4*>(&lds_w[wn1][l16][sw]);
-          const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm0][sw]);
-          const i32x4 a1 = *reinterpret_cast<const i32x4*>(&lds_x[xm1][sw]);
-          c00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0,
-                                                           c00, false);
-          c01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1,
-                                                           c01, false);
-          c10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0,
-                                                           c10, false);
-          c11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1,
-                                                           c11, false);
+          const WmmaInt8Frag b0 = LoadWmmaFrag(&lds_w[wn0][l16][sw], half);
+          const WmmaInt8Frag b1 = LoadWmmaFrag(&lds_w[wn1][l16][sw], half);
+          const WmmaInt8Frag a0 = LoadWmmaFrag(&lds_x[xm0][sw], half);
+          const WmmaInt8Frag a1 = LoadWmmaFrag(&lds_x[xm1][sw], half);
+          c00 = WmmaIu8(a0, b0, c00);
+          c01 = WmmaIu8(a0, b1, c01);
+          c10 = WmmaIu8(a1, b0, c10);
+          c11 = WmmaIu8(a1, b1, c11);
           __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          const float s0 = s_xs[(m_base + t0) * 16 + 2 * e + half];
-          const float s1 = s_xs[(m_base + t0 + 1) * 16 + 2 * e + half];
+          const float s0 = s_xs[(m_base + t0) * 16 + WmmaRow(e, half)];
+          const float s1 = s_xs[(m_base + t0 + 1) * 16 + WmmaRow(e, half)];
           acc[t0][0][e] =
               __builtin_fmaf(BiasedI32ToF32(c00[e]), s0, acc[t0][0][e]);
           acc[t0][1][e] =
@@ -2358,20 +2398,16 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
           const int sw = (ks ^ (l16 & 7)) * 4;
-          const i32x4 b0 =
-              *reinterpret_cast<const i32x4*>(&lds_w[wn0][l16][sw]);
-          const i32x4 b1 =
-              *reinterpret_cast<const i32x4*>(&lds_w[wn1][l16][sw]);
-          const i32x4 a0 = *reinterpret_cast<const i32x4*>(&lds_x[xm][sw]);
-          c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0,
-                                                          c0, false);
-          c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1,
-                                                          c1, false);
+          const WmmaInt8Frag b0 = LoadWmmaFrag(&lds_w[wn0][l16][sw], half);
+          const WmmaInt8Frag b1 = LoadWmmaFrag(&lds_w[wn1][l16][sw], half);
+          const WmmaInt8Frag a0 = LoadWmmaFrag(&lds_x[xm][sw], half);
+          c0 = WmmaIu8(a0, b0, c0);
+          c1 = WmmaIu8(a0, b1, c1);
           __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          const float s0 = s_xs[(m_base + t) * 16 + 2 * e + half];
+          const float s0 = s_xs[(m_base + t) * 16 + WmmaRow(e, half)];
           acc[t][0][e] =
               __builtin_fmaf(BiasedI32ToF32(c0[e]), s0, acc[t][0][e]);
           acc[t][1][e] =
@@ -2394,7 +2430,7 @@ __global__ void __launch_bounds__(512, 2)
         break;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int row_m = m_block + (m_base + t) * 16 + 2 * e + half;
+        const int row_m = m_block + (m_base + t) * 16 + WmmaRow(e, half);
         if (row_m < M) {
           __half* row = Y_f16 + static_cast<std::size_t>(row_m) * N;
           StoreHalfPair(SigmoidHalfBits(acc[t][0][e], wsc0), l16, row, col_n0);
@@ -2409,7 +2445,7 @@ __global__ void __launch_bounds__(512, 2)
         break;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int row_m = m_block + (m_base + t) * 16 + 2 * e + half;
+        const int row_m = m_block + (m_base + t) * 16 + WmmaRow(e, half);
         if (row_m < M) {
           const std::size_t base_idx = static_cast<std::size_t>(row_m) * N;
           if (Y_f32) {
@@ -3066,11 +3102,10 @@ __global__ void HaloTqMoeFusedGateUpWmma2TileKernel(
     const std::int8_t* x_ptr = x_base + (g << 7);
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c0, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c0 = WmmaIu8(a_vec, b_vec, c0);
     }
 
     DecodeTileWithPrevToLds<V, StepBits>(
@@ -3081,16 +3116,15 @@ __global__ void HaloTqMoeFusedGateUpWmma2TileKernel(
     i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c1, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&smem.lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c1 = WmmaIu8(a_vec, b_vec, c1);
     }
 
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int m = 2 * e + half;
+      const int m = WmmaRow(e, half);
       const float s =
           (m < cnt) ? xs[static_cast<std::size_t>(s_xrow[m]) * n_groups + g]
                     : 0.0F;
@@ -3106,6 +3140,23 @@ __global__ void HaloTqMoeFusedGateUpWmma2TileKernel(
 
   for (int base_r = 0; base_r < cnt; base_r += 8) {
     LdsBarrier();
+#if defined(__GFX12__)
+    if (half == (base_r >> 3)) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int m = base_r + e;
+        if (m < cnt) {
+          if (!is_up) {
+            smem.epi.g[e][col_local0] = acc0[e] * wsc0;
+            smem.epi.g[e][col_local1] = acc1[e] * wsc1;
+          } else {
+            smem.epi.u[e][col_local0] = acc0[e] * wsc0;
+            smem.epi.u[e][col_local1] = acc1[e] * wsc1;
+          }
+        }
+      }
+    }
+#else
     const int e0 = base_r >> 1;
 #pragma unroll
     for (int de = 0; de < 4; ++de) {
@@ -3122,6 +3173,7 @@ __global__ void HaloTqMoeFusedGateUpWmma2TileKernel(
         }
       }
     }
+#endif
     LdsBarrier();
     const int r = base_r + wave;
     if (r < cnt) {
@@ -3209,11 +3261,10 @@ __global__ void HaloTqMoeSingleWmma2TileKernel(
     const std::int8_t* x_ptr = x_base + (g << 7);
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c0, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c0 = WmmaIu8(a_vec, b_vec, c0);
     }
 
     DecodeTileWithPrevToLds<V, StepBits>(
@@ -3224,16 +3275,15 @@ __global__ void HaloTqMoeSingleWmma2TileKernel(
     i32x8 c1 = kI32ToF32BiasVec;
 #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
-      const i32x4 a_vec = *reinterpret_cast<const i32x4*>(x_ptr + ks * 16);
-      const i32x4 b_vec = *reinterpret_cast<const i32x4*>(
-          &lds_w[wave][l16][(ks ^ (l16 & 7)) * 4]);
-      c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_vec, true, b_vec,
-                                                      c1, false);
+      const WmmaInt8Frag a_vec = LoadWmmaFrag(x_ptr + ks * 16, half);
+      const WmmaInt8Frag b_vec =
+          LoadWmmaFrag(&lds_w[wave][l16][(ks ^ (l16 & 7)) * 4], half);
+      c1 = WmmaIu8(a_vec, b_vec, c1);
     }
 
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const int m = 2 * e + half;
+      const int m = WmmaRow(e, half);
       const float s =
           (m < cnt) ? xs[static_cast<std::size_t>(s_xrow[m]) * n_groups + g]
                     : 0.0F;
@@ -3248,7 +3298,7 @@ __global__ void HaloTqMoeSingleWmma2TileKernel(
   const float wsc1 = ws[col1];
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
-    const int m = 2 * e + half;
+    const int m = WmmaRow(e, half);
     if (m < cnt) {
       const std::size_t row_off = static_cast<std::size_t>(s_slot[m]) * N;
       Y[row_off + col0] = acc0[e] * wsc0;
@@ -3383,20 +3433,18 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const int sw_c = (ks ^ (l16 & 7)) * 4;
-        const i32x4 a = *reinterpret_cast<const i32x4*>(&smem.main.x[xm][sw_c]);
-        const i32x4 bg =
-            *reinterpret_cast<const i32x4*>(&smem.main.w[w8][l16][sw_c]);
-        const i32x4 bu =
-            *reinterpret_cast<const i32x4*>(&smem.main.w[8 + w8][l16][sw_c]);
-        cg = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, bg, cg,
-                                                        false);
-        cu = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, bu, cu,
-                                                        false);
+        const WmmaInt8Frag a = LoadWmmaFrag(&smem.main.x[xm][sw_c], half);
+        const WmmaInt8Frag bg =
+            LoadWmmaFrag(&smem.main.w[w8][l16][sw_c], half);
+        const WmmaInt8Frag bu =
+            LoadWmmaFrag(&smem.main.w[8 + w8][l16][sw_c], half);
+        cg = WmmaIu8(a, bg, cg);
+        cu = WmmaIu8(a, bu, cu);
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const float sc = s_xs[t * 16 + 2 * e + half];
+        const float sc = s_xs[t * 16 + WmmaRow(e, half)];
         acc_g[p][e] = __builtin_fmaf(BiasedI32ToF32(cg[e]), sc, acc_g[p][e]);
         acc_u[p][e] = __builtin_fmaf(BiasedI32ToF32(cu[e]), sc, acc_u[p][e]);
       }
@@ -3421,7 +3469,7 @@ __global__ void __launch_bounds__(512, 2)
     if (my_t < live) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int r_in_tile = 2 * e + half;
+        const int r_in_tile = WmmaRow(e, half);
         float gv = acc_g[p][e] * wsg;
         float uv = acc_u[p][e] * wsu;
         if (limit > 0.0F) {
@@ -3577,26 +3625,22 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         const int sw_c = (ks ^ (l16 & 7)) * 4;
-        const i32x4 b_vec =
-            *reinterpret_cast<const i32x4*>(&smem.main.w[wave][l16][sw_c]);
-        const i32x4 a0 =
-            *reinterpret_cast<const i32x4*>(&smem.main.x[xm0][sw_c]);
-        c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b_vec,
-                                                        c0, false);
+        const WmmaInt8Frag b_vec =
+            LoadWmmaFrag(&smem.main.w[wave][l16][sw_c], half);
+        const WmmaInt8Frag a0 = LoadWmmaFrag(&smem.main.x[xm0][sw_c], half);
+        c0 = WmmaIu8(a0, b_vec, c0);
         if (has1) {
-          const i32x4 a1 =
-              *reinterpret_cast<const i32x4*>(&smem.main.x[xm1][sw_c]);
-          c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b_vec,
-                                                          c1, false);
+          const WmmaInt8Frag a1 = LoadWmmaFrag(&smem.main.x[xm1][sw_c], half);
+          c1 = WmmaIu8(a1, b_vec, c1);
         }
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         acc[t0][e] = __builtin_fmaf(BiasedI32ToF32(c0[e]),
-                                    s_xs[t0 * 16 + 2 * e + half], acc[t0][e]);
+                                    s_xs[t0 * 16 + WmmaRow(e, half)], acc[t0][e]);
         if (has1) {
           acc[t1][e] = __builtin_fmaf(BiasedI32ToF32(c1[e]),
-                                      s_xs[t1 * 16 + 2 * e + half], acc[t1][e]);
+                                      s_xs[t1 * 16 + WmmaRow(e, half)], acc[t1][e]);
         }
       }
       __builtin_amdgcn_sched_barrier(0);
@@ -3613,7 +3657,7 @@ __global__ void __launch_bounds__(512, 2)
     if (t >= live) break;
 #pragma unroll
     for (int e = 0; e < 8; ++e)
-      smem.stage[2 * e + half][col_local] = acc[t][e] * wsc;
+      smem.stage[WmmaRow(e, half)][col_local] = acc[t][e] * wsc;
     LdsBarrier();
 
     const int slot = s_slot[t * 16 + wave];
