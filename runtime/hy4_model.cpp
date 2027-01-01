@@ -82,6 +82,12 @@ Model::~Model() {
     (void)hipSetDevice(halo_dev_);
     if (halo_stream_)
       (void)hipStreamSynchronize(halo_stream_);
+    if (halo_stage_) {
+      (void)hipSetDevice(core_dev_);
+      if (stream_) (void)hipStreamSynchronize(stream_);
+      (void)hipHostFree(halo_stage_);
+      (void)hipSetDevice(halo_dev_);
+    }
     for (hipEvent_t& e : ev_to_core_) {
       if (e) {
         (void)hipEventDestroy(e);

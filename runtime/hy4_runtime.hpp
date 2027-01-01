@@ -243,6 +243,7 @@ private:
   int core_dev_ = 0;
   int halo_dev_ = 0;
   hipStream_t halo_stream_ = nullptr;
+  void* halo_stage_ = nullptr;  // One pinned chunk, shared by the ordered streams.
   static constexpr std::uint32_t kDualEventSlots = 64;
   std::array<hipEvent_t, kDualEventSlots> ev_to_halo_{};
   std::array<hipEvent_t, kDualEventSlots> ev_to_core_{};

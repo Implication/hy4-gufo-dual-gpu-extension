@@ -2751,10 +2751,15 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     }
     if (m.prof_pass_active_)
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[1], hst));
-    HY4_CHECK(hy4_peer_copy_bytes(
-        halo_moe_half, moe_half,
-        static_cast<std::uint64_t>(n) * c.n_latent * sizeof(std::uint16_t),
-        hst));
+    const auto return_bytes = std::uint64_t{n} * c.n_latent * sizeof(std::uint16_t);
+    const bool staged = is_halotq_exps && m.halo_stage_ && n >= 256 && n <= m.max_chunk_;
+    // The next Halo layer waits on the core's next input before reusing the buffer.
+    if (staged) {
+      HY4_CHECK(hipMemcpyAsync(m.halo_stage_, halo_moe_half, return_bytes,
+                               hipMemcpyDeviceToHost, hst));
+    } else {
+      HY4_CHECK(hy4_peer_copy_bytes(halo_moe_half, moe_half, return_bytes, hst));
+    }
     if (m.prof_pass_active_)
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[2], hst));
     HY4_CHECK(hipEventRecord(m.ev_to_core_[ev_slot], hst));
@@ -2815,6 +2820,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (m.prof_pass_active_) {
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[4], st));
       m.profile_layers_[il].split = true;
+    }
+    if (staged) {
+      // ev_to_core_ guarantees that the pinned chunk is ready to consume.
+      HY4_CHECK(hipMemcpyAsync(moe_half, m.halo_stage_, return_bytes,
+                               hipMemcpyHostToDevice, st));
     }
     if (use_hot) {
       HY4_CHECK(hy4_add_half(moe_half, hot_moe_half, moe_half,
