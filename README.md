@@ -30,11 +30,13 @@ Everything below is gated behind `HY4_DUAL_GPU=1` (and individual `HY4_DUAL_*` e
 4. **Halo-Hosted Vision Sidecar (`runtime/hy4_vision.cpp`):** Runs `mmproj-Hy4.1-flash-BF16.gguf` on `halo_dev_` (`gfx1151`, zero discrete-GPU VRAM cost) and stages encoded image embeddings to `core_dev_` via pinned host memory.
 5. **Minimal `Containerfile`:** Builds directly on `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` (Gufo's minimal Nix runtime—no Ubuntu base layer). *(Native `nix build` outside the container has not been tested on this fork.)*
 
-**Tested hardware:** Radeon AI PRO R9700 (`gfx1201`, 32 GiB, 220 W cap) + AMD Strix Halo (`gfx1151`, 128 GiB UMA) over **USB4**. Should also work on **RX 9070 / 9070 XT** (`gfx1201`, with lower `HY4_DUAL_HOT_EXPERTS`) and any RDNA 4 eGPU/PCIe card. Because LatentMoE compresses routed activations to `1536` dims, **USB4 vs. OCuLink barely matters** (`~1.5–2%` decode overhead). *(Untested speculative adaptation notes for RDNA 3 discrete GPUs—intended as a starting point for a coding LLM—live in [docs/DUAL_GPU.md](docs/DUAL_GPU.md#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series-untested).)*
+**Tested hardware:** Radeon AI PRO R9700 (`gfx1201`, 32 GiB, 220 W cap) + AMD Strix Halo (`gfx1151`, 128 GiB UMA) over **USB4**. Other RDNA 4 cards may need a smaller hot-expert budget. **The return path matters:** staging Halo results through pinned host memory improved long-prompt prefill by 18.1–18.4% on this USB4 setup, with no meaningful decode change. Both runs used USB4; OCuLink was not tested. See [measurements and opt-in instructions](docs/v0.0.2.md). *(Untested speculative adaptation notes for RDNA 3 discrete GPUs—intended as a starting point for a coding LLM—live in [docs/DUAL_GPU.md](docs/DUAL_GPU.md#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series-untested).)*
 
 ---
 
 ## Benchmarks
+
+The tables below record earlier workloads. The 40.9K prompt differs from the [45,206-token staging comparison](docs/v0.0.2.md); do not compare their rates as a before/after test.
 
 ### 1. Dual-GPU HaloTQ-v4 (`Tsuru93/Hy4.1-flash-HaloTQ-v4` `4.0 bpw` + `DFly2.1` + Vision)
 

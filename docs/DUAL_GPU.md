@@ -15,7 +15,7 @@ Single-GPU behavior is untouched when `HY4_DUAL_GPU` is unset or `0`.
 | :--- | :--- | :--- | :---: |
 | **Core GPU (`core_dev_`)** | Radeon AI PRO R9700 (`gfx1201`, RDNA 4, 32 GiB GDDR6, 220 W cap) | Always-active core (`5.73 GiB` HaloTQ / `7.61 GiB` Q4_K_M) + `256K` KV/indexer + `DFly2.1` (`742 MiB`) + top-K hot experts (`13.6–15.2 GiB`) | `557.5 GB/s` |
 | **Expert GPU (`halo_dev_`)** | AMD Strix Halo (`gfx1151`, RDNA 3.5, 128 GiB LPDDR5X-8000 UMA) | Cold routed MoE experts (`69.55 GiB` HaloTQ / `83.35 GiB` Q4_K_M, `0` swap) + optional `mmproj` vision sidecar (`930 MiB`) | `211.2 GB/s` |
-| **Interconnect** | USB4 PCIe tunneling | Compressed `1536`-dim LatentMoE activations + expert IDs/weights (`~100 KB/layer` decode, `~12.6 MB/layer` prefill) | `~3.8 GB/s` |
+| **Interconnect** | USB4 PCIe tunneling | Compressed `1536`-dim LatentMoE activations + expert IDs/weights (`~100 KB/layer` decode, `~12.6 MB/layer` prefill) | Direction and copy method dependent |
 | **Storage** | Local NVMe SSD | Direct `pread` of the `63.4 GB` FP8 Engram table (zero GPU RAM) | — |
 
 ### Other GPUs
@@ -24,7 +24,7 @@ Single-GPU behavior is untouched when `HY4_DUAL_GPU` is unset or `0`.
 - **RDNA 3 (`gfx1100` / `gfx1101` / `gfx1102`, e.g. RX 7900 XTX / XT / GRE):**  
   *(Untested speculation)* Gufo and `hy4-gufo-extension` are natively RDNA 3 (`gfx11`) engines, so no kernel rewrites should be required. See [Section 7](#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series-untested) below for an untested starting guide intended for a coding LLM or tinkerer.
 - **USB4 vs. OCuLink vs. Desktop PCIe:**  
-  On `Hy4.1-flash`, **USB4 vs. OCuLink barely matters**. Because LatentMoE compresses the MoE activation down to `1536` dims before crossing the cable, USB4 accounts for only **`~1.5–2 ms` of a `100 ms` decode step (`~1.5–2%`)** and **`~4%` net in prefill**. OCuLink was not tested here, and you do not need it for `Hy4.1-flash` (it only becomes a major factor on non-LatentMoE models with wider hidden states).
+  We tested USB4 only. The earlier 4% prefill estimate understated how much the return path mattered. With `HY4_HALO_STAGE=1`, prefill throughput rose 18.13% on a 45,206-token prompt and 18.43% on an 8,851-token prompt. Decode was effectively unchanged. These are [comparisons of two transfer strategies](v0.0.2.md), not estimates of the cost of USB4 relative to OCuLink or desktop PCIe.
 
 ---
 
@@ -42,7 +42,7 @@ flowchart LR
     Vision["Vision Sidecar (optional)\n(mmproj BF16, 930 MiB)"]
   end
   NVMe -->|"Engram rows"| CoreWeights
-  Core -->|"USB4 / OCuLink (~3.8 GB/s)\n1536-dim latent + cold IDs/weights"| Halo
+  Core -->|"USB4 (tested)\n1536-dim latent + cold IDs/weights"| Halo
   Halo -->|"Posted-write partial MoE sum"| Core
   Vision -->|"Host-staged image rows"| CoreWeights
 ```
@@ -252,7 +252,7 @@ If you (or a coding agent) want to build for an RDNA 3 discrete GPU + Strix Halo
 
 ## 8. Terminology Encyclopedia
 
-- **LatentMoE:** Instead of routing full-width hidden states (`3072` dims) into every MoE expert, `Hy4.1-flash` projects activations into a compressed `1536`-dim latent space first. That small bottleneck is why USB4 (`~3.8 GB/s`) barely slows this dual-GPU split.
+- **LatentMoE:** Instead of routing full-width hidden states (`3072` dims) into every MoE expert, `Hy4.1-flash` projects activations into a compressed `1536`-dim latent space first. This reduces bytes per token, but large batches still expose transfer latency. The direction and method of the copy matter.
 - **Zipfian Hot-Expert Splitting:** Real workloads don't use all 512 experts equally—a small "head" of hot experts handles the majority of tokens. Caching the top-K hot experts per layer on the fast discrete GPU while Strix Halo runs the cold tail lets both GPUs work in parallel inside every layer.
 - **MLA (Multi-head Latent Attention):** Compresses the attention KV cache into a low-rank latent vector (`576` dims, `13.8 KB/token` in `binary16`), so `256K` context takes only `~3.5 GiB` on the discrete GPU.
 - **`kpool` Sparse Indexer:** Scores compressed 4-token key pools across the full context and picks only the top `2,048` positions for MLA attention to read—keeping attention bounded at long context.
