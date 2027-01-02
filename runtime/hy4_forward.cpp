@@ -1588,6 +1588,18 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     }
   }
 
+  HY4_CHECK(hy4_embed_q8_0(w.tok_embd.data, s.tokens, n, c.n_embd, s.x, st));
+  for (const Rows& part : rows) {
+    for (const ImageCopy& copy : part.session->image_copies_) {
+      HY4_CHECK(
+          hipMemcpyAsync(s.x + std::size_t{copy.row} * c.n_embd,
+                         copy.rows + std::size_t{copy.offset} * c.n_embd,
+                         std::size_t{copy.count} * c.n_embd * sizeof(float),
+                         hipMemcpyDeviceToDevice, st));
+    }
+  }
+  HY4_CHECK(hy4_hc_init(s.x, s.h, n, c.hc, c.n_embd, st));
+
   // Engram rows for every module, hashed against each session's history.
   const std::uint32_t modules = static_cast<std::uint32_t>(c.engram_layers.size());
   const std::uint32_t cols = modules ? c.EngramCols() : 0;
@@ -1683,18 +1695,6 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                           st);
     return rc;
   };
-
-  HY4_CHECK(hy4_embed_q8_0(w.tok_embd.data, s.tokens, n, c.n_embd, s.x, st));
-  for (const Rows& part : rows) {
-    for (const ImageCopy& copy : part.session->image_copies_) {
-      HY4_CHECK(
-          hipMemcpyAsync(s.x + std::size_t{copy.row} * c.n_embd,
-                         copy.rows + std::size_t{copy.offset} * c.n_embd,
-                         std::size_t{copy.count} * c.n_embd * sizeof(float),
-                         hipMemcpyDeviceToDevice, st));
-    }
-  }
-  HY4_CHECK(hy4_hc_init(s.x, s.h, n, c.hc, c.n_embd, st));
 
   // A half's hy4_hc_post is deferred into the next pre-mix
   // (hy4_hc_post_pre_norm) unless something reads h in between. Decode passes
@@ -2649,6 +2649,17 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     // Join Halo's routed output, add R9700's hot-expert output, and project up.
     if (m.prof_pass_active_)
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[3], st));
+    static const bool dual_ra = []() {
+      const char* v = std::getenv("HY4_DUAL_READ_AHEAD");
+      return !v || v[0] != '0';
+    }();
+    if (dual_ra && n <= kReadAheadTokens) {
+      m.ReadAhead(kReadAheadLatent, l.routed_up);
+      if (il + 1 < c.n_layer) {
+        const Layer& next = m.weights_.layers[il + 1];
+        m.ReadAhead(kReadAheadQuery, next.wq_a, &next.wq_b);
+      }
+    }
     HY4_CHECK(hipStreamWaitEvent(st, m.ev_to_core_[ev_slot], 0));
     if (m.prof_pass_active_) {
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].core[4], st));
@@ -2752,7 +2763,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (m.prof_pass_active_)
       HY4_CHECK(hipEventRecord(m.profile_layers_[il].halo[1], hst));
     const auto return_bytes = std::uint64_t{n} * c.n_latent * sizeof(std::uint16_t);
-    const bool staged = is_halotq_exps && m.halo_stage_ && n >= 256 && n <= m.max_chunk_;
+    const bool staged = m.halo_stage_ && n >= 256 && n <= m.max_chunk_;
     // The next Halo layer waits on the core's next input before reusing the buffer.
     if (staged) {
       HY4_CHECK(hipMemcpyAsync(m.halo_stage_, halo_moe_half, return_bytes,

@@ -692,6 +692,11 @@ int hy4_sum_slots_masked_half(const float* y, const int32_t* ids,
 /* Elementwise FP16 add: out[i] = a[i] + b[i]. */
 int hy4_add_half(const uint16_t* a, const uint16_t* b, uint16_t* out,
                  uint64_t count, hipStream_t stream);
+/* Map DFly2.1 argmax index on device to vocab token ID, feeding next slot's
+ * prev token and recording the draft without a host round-trip sync. */
+int hy4_dfly_map_token(const int32_t* best, uint32_t head_rows,
+                       const int32_t* dev_ids, int32_t* prev_out,
+                       int32_t* draft_slot_out, hipStream_t stream);
 
 #ifdef __cplusplus
 }

@@ -598,6 +598,15 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       return nullptr;
     }
     (void)hipSetDevice(m->core_dev_);
+    const char* stage = std::getenv("HY4_HALO_STAGE");
+    if (stage && stage[0] == '1' && stage[1] == '\0' && m->max_chunk_ >= 256) {
+      const std::size_t bytes = max_n * c.n_latent * sizeof(std::uint16_t);
+      if (hipHostMalloc(&m->halo_stage_, bytes, hipHostMallocPortable) != hipSuccess) {
+        *error = "hy4: pinned Halo return allocation failed";
+        return nullptr;
+      }
+      std::fprintf(stderr, "hy4: pinned Halo return bytes=%zu min_rows=256\n", bytes);
+    }
     for (hipEvent_t& e : m->ev_to_halo_) {
       if (e) {
         (void)hipEventDestroy(e);

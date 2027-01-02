@@ -219,6 +219,7 @@ struct Drafter::Buffers {
   std::int32_t* iota = nullptr;    // [max selection] 0, 1, ...
   std::int32_t* prev = nullptr;    // [S] the token before each slot
   std::int32_t* best = nullptr;    // [S] each slot's draft
+  std::int32_t* draft_out = nullptr;  // [kBlock] device-chained single-session drafts
   std::int32_t* table_new = nullptr;  // [S][table_capacity_] tokens to add
   float* best_work = nullptr;      // hy4_argmax_work_floats()
   float* conf = nullptr;           // [S] confidence logits
@@ -277,6 +278,7 @@ struct Drafter::HostIo {
   std::int32_t ac_pos0[kMaxSessions];
   float conf[kMaxSessions];
   std::int32_t best[kMaxSessions];
+  std::int32_t draft_out[kBlock];
   std::int32_t* table_new;  // [kMaxSessions * table_capacity_] pinned
 };
 
@@ -622,6 +624,7 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   ok = DeviceAlloc(&b.tokens, R, own) && DeviceAlloc(&b.pos, R, own) &&
        DeviceAlloc(&b.iota, b.max_sel, own) && DeviceAlloc(&b.prev, S, own) &&
        DeviceAlloc(&b.best, S, own) &&
+       DeviceAlloc(&b.draft_out, kBlock, own) &&
        DeviceAlloc(&b.best_work, hy4_argmax_work_floats(), own) &&
        DeviceAlloc(&b.conf, S, own) && DeviceAlloc(&b.x, R * kHidden, own) &&
        DeviceAlloc(&b.xn, R * kHidden, own) &&
@@ -1118,6 +1121,14 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   // first slot that passes confidence instead of re-reading it per drafted
   // token.
   const bool batch_prefix = from_anchor_ && !has_ac_ && ns == 1;
+  const bool fast_single =
+      batch_prefix && (forced.empty() || forced[0].empty()) &&
+      max_count <= kBlock;
+  if (fast_single) {
+    io.prev[0] = anchors[0];
+    HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, st));
+  }
   bool precomputed_prefix = false;
   std::uint32_t prefix_base_slot = 0;
   const std::size_t vstride = c.n_vocab;
@@ -1153,19 +1164,24 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
         continue;
       break;
     }
-    for (std::uint32_t j = 0; j < na; ++j) {
-      io.prev[j] =
-          prev[active[j]];  // read by the copy before the synchronization below
-      io.ac_pos[j] = io.pos[active[j] * B + k - shift];
-      HY4_CHECK(hipMemcpyAsync(
-          b.hs + std::size_t{j} * kHidden,
-          b.xn + (std::size_t{active[j]} * B + k - shift) * kHidden,
-          kHidden * sizeof(float), hipMemcpyDeviceToDevice, st));
+    float* slot_hs = b.hs;
+    if (fast_single) {
+      slot_hs = b.xn + std::size_t{k - shift} * kHidden;
+    } else {
+      for (std::uint32_t j = 0; j < na; ++j) {
+        io.prev[j] =
+            prev[active[j]];  // read by the copy before the synchronization below
+        io.ac_pos[j] = io.pos[active[j] * B + k - shift];
+        HY4_CHECK(hipMemcpyAsync(
+            b.hs + std::size_t{j} * kHidden,
+            b.xn + (std::size_t{active[j]} * B + k - shift) * kHidden,
+            kHidden * sizeof(float), hipMemcpyDeviceToDevice, st));
+      }
+      HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, na * sizeof(std::int32_t),
+                               hipMemcpyHostToDevice, st));
     }
-    HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, na * sizeof(std::int32_t),
-                             hipMemcpyHostToDevice, st));
     HY4_CHECK(hy4_embed_q8_0(tw.tok_embd.data, b.prev, na, kHidden, b.y, st));
-    HY4_CHECK(hy4_rms_norm_pair_cat(b.hs, corr_hnorm_.f32(), b.y,
+    HY4_CHECK(hy4_rms_norm_pair_cat(slot_hs, corr_hnorm_.f32(), b.y,
                                     corr_enorm_.f32(), b.cat, na, kHidden, kEps,
                                     st));
     if (!SwigluVec(corr_gate_, corr_up_, b.ffa, b.ffb, b.ffc, kHidden, b.cat,
@@ -1173,7 +1189,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
       return false;
     // What the LM head reads: the corrected hidden, or in DFly2.1 the slot's
     // own, with the correction added to the logits below.
-    float* hk = from_anchor_ ? b.hs : b.hk;
+    float* hk = from_anchor_ ? slot_hs : b.hk;
     if (from_anchor_) {
       if (!MatVec(lc_down_, b.ffc, b.low, kLcRank, kHidden, na, ex, error))
         return false;
@@ -1411,6 +1427,15 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
       HY4_CHECK(hy4_argmax(logits, head_rows_ + table_rows, b.best_work,
                            b.best + r, st));
     }
+    if (fast_single) {
+      const auto table_rows =
+          tables[0] ? static_cast<std::uint32_t>(tables[0]->ids.size()) : 0u;
+      HY4_CHECK(hy4_dfly_map_token(
+          b.best, head_rows_, table_rows ? tables[0]->dev_ids : nullptr, b.prev,
+          b.draft_out + total_drafted, st));
+      ++total_drafted;
+      continue;
+    }
     HY4_CHECK(hipMemcpyAsync(io.best, b.best, kept * sizeof(std::int32_t),
                              hipMemcpyDeviceToHost, st));
     HY4_CHECK(hipStreamSynchronize(st));
@@ -1422,6 +1447,13 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
       drafts[s]->push_back(prev[s]);
       ++total_drafted;
     }
+  }
+  if (fast_single && total_drafted > 0) {
+    HY4_CHECK(hipMemcpyAsync(io.draft_out, b.draft_out,
+                             total_drafted * sizeof(std::int32_t),
+                             hipMemcpyDeviceToHost, st));
+    HY4_CHECK(hipStreamSynchronize(st));
+    drafts[0]->assign(io.draft_out, io.draft_out + total_drafted);
   }
   return true;
 }

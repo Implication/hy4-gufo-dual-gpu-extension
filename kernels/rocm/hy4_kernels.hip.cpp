@@ -8,9 +8,10 @@
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
-#include <climits>
+#include <cstdlib>
 
 #include "hy4_gumbel.h"
 
@@ -5028,7 +5029,11 @@ int hy4_indexer_score(const float* q, const float* w, const float* pooled, const
                       hipStream_t stream) {
   if (n == 0 || n_pool_max == 0) return 0;
   if (dim == kIdxDim && heads <= kIdxMaxHeads) {
-    if (n >= 4 && IsGfx12Device()) {
+    static const uint32_t wmma_min_n = []() {
+      const char* v = std::getenv("HY4_IDX_WMMA_MIN_N");
+      return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 4u;
+    }();
+    if (n >= wmma_min_n && IsGfx12Device()) {
       const uint32_t gblocks = (n_pool_max + kIdxWmmaGrp - 1) / kIdxWmmaGrp;
       const uint32_t tblocks = (n + kIdxWmmaTok - 1) / kIdxWmmaTok;
       IndexerScoreWmmaGfx12<<<dim3(gblocks, tblocks), 32 * kIdxWmmaWaves, 0,
@@ -5510,6 +5515,18 @@ __global__ void SplitRoutePeerCopyKernel(
   }
 }
 
+__global__ void DflyMapTokenKernel(const int32_t* best, uint32_t head_rows,
+                                   const int32_t* dev_ids, int32_t* prev_out,
+                                   int32_t* draft_slot_out) {
+  const int32_t idx = best[0];
+  const int32_t tok =
+      (static_cast<uint32_t>(idx) < head_rows || dev_ids == nullptr)
+          ? idx
+          : dev_ids[idx - head_rows];
+  if (prev_out) prev_out[0] = tok;
+  if (draft_slot_out) draft_slot_out[0] = tok;
+}
+
 }  // namespace
 
 int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
@@ -5615,6 +5632,14 @@ int hy4_add_half(const uint16_t* a, const uint16_t* b, uint16_t* out,
       reinterpret_cast<const _Float16*>(a),
       reinterpret_cast<const _Float16*>(b), reinterpret_cast<_Float16*>(out),
       count);
+  return Status();
+}
+
+int hy4_dfly_map_token(const int32_t* best, uint32_t head_rows,
+                       const int32_t* dev_ids, int32_t* prev_out,
+                       int32_t* draft_slot_out, hipStream_t stream) {
+  DflyMapTokenKernel<<<1, 1, 0, stream>>>(best, head_rows, dev_ids, prev_out,
+                                          draft_slot_out);
   return Status();
 }
 
