@@ -2499,6 +2499,94 @@ __global__ void __launch_bounds__(kBlock)
     out[k * kpool + threadIdx.x] = at <= p ? at : -1;
   }
 }
+
+__global__ void __launch_bounds__(kBlock)
+    KpoolSelectSorted(const float* score, const int32_t* n_pool,
+                      uint32_t n_pool_max, const int32_t* pos, uint32_t k,
+                      uint32_t kpool, int32_t* sel, uint32_t* count_out,
+                      uint32_t n_sel) {
+  static_assert(kBlock == 256, "a histogram bin per thread");
+  __shared__ uint32_t hist[256];
+  __shared__ uint64_t keys[kSelMax];
+  __shared__ uint32_t grps[kSelMax];
+  __shared__ uint64_t prefix_s;
+  __shared__ uint32_t want_s, count_s;
+  const uint32_t t = blockIdx.x;
+  const float* row = score + (uint64_t)t * n_pool_max;
+  int32_t* out = sel + (uint64_t)t * n_sel;
+  const uint32_t visible = (uint32_t)n_pool[t];
+  const uint32_t take = visible < k ? visible : k;
+  for (uint32_t i = threadIdx.x; i < n_sel; i += blockDim.x)
+    out[i] = -1;
+  uint64_t prefix = 0, mask = 0;
+  if (take < visible) {
+    if (threadIdx.x == 0)
+      want_s = take;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      hist[threadIdx.x] = 0;
+      __syncthreads();
+      for (uint32_t g = threadIdx.x; g < visible; g += blockDim.x) {
+        const uint64_t key = SelKey(row[g], g);
+        if ((key & mask) == prefix)
+          atomicAdd(&hist[(key >> shift) & 0xff], 1u);
+      }
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        uint32_t want = want_s, b = 255;
+        for (;; --b) {
+          if (hist[b] >= want)
+            break;
+          want -= hist[b];
+        }
+        want_s = want;
+        prefix_s = prefix | (uint64_t)b << shift;
+      }
+      __syncthreads();
+      prefix = prefix_s;
+      mask |= (uint64_t)0xff << shift;
+    }
+  }
+  if (threadIdx.x == 0)
+    count_s = 0;
+  __syncthreads();
+  for (uint32_t g = threadIdx.x; g < visible; g += blockDim.x) {
+    const uint64_t key = SelKey(row[g], g);
+    if (take == visible || key >= prefix)
+      keys[atomicAdd(&count_s, 1u)] = key;
+  }
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < kSelMax; i += blockDim.x)
+    grps[i] = (i < take) ? (0xffffffffu - (uint32_t)keys[i]) : 0xffffffffu;
+  __syncthreads();
+  for (uint32_t size = 2; size <= kSelMax; size <<= 1) {
+    for (uint32_t stride = size / 2; stride > 0; stride >>= 1) {
+      for (uint32_t i = threadIdx.x; i < kSelMax; i += blockDim.x) {
+        const uint32_t j = i ^ stride;
+        if (j > i) {
+          const bool asc = (i & size) == 0;
+          const uint32_t a = grps[i], b = grps[j];
+          if (asc ? a > b : a < b) {
+            grps[i] = b;
+            grps[j] = a;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (uint32_t i = threadIdx.x; i < take * kpool; i += blockDim.x) {
+    out[i] = (int32_t)(grps[i / kpool] * kpool + (i % kpool));
+  }
+  const int32_t p = pos[t];
+  const int32_t first = p - p % (int32_t)kpool;
+  const uint32_t rem = (uint32_t)(p - first + 1);
+  if (threadIdx.x < rem) {
+    out[take * kpool + threadIdx.x] = first + (int32_t)threadIdx.x;
+  }
+  if (threadIdx.x == 0) {
+    count_out[t] = take * kpool + rem;
+  }
+}
 // One block per row (t, h).
 __global__ void AttnSoftmax(float* scores, uint32_t heads, uint32_t n_keys, int32_t key_pos0, const int32_t* pos,
                             uint32_t window, const float* mask, const float* sinks) {
@@ -5193,25 +5281,35 @@ uint64_t hy4_mla_attention_work(uint32_t n, uint32_t heads, uint32_t n_sel) {
   return lists + (uint64_t)n * AttnSplits(heads) * heads * (2 + kAttnDv);
 }
 
-int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
-                      const int32_t* pos, uint32_t window, const int32_t* sel,
-                      uint32_t n_sel, const float* sinks, float scale,
-                      float* out, uint32_t n, uint32_t heads, uint32_t dk,
-                      uint32_t dv, float* work, uint64_t work_floats,
-                      hipStream_t stream) {
+int hy4_mla_attention_presorted(const float* q, const uint16_t* cache,
+                                uint32_t ring, const int32_t* pos,
+                                uint32_t window, const int32_t* sel,
+                                const uint32_t* sel_count, uint32_t n_sel,
+                                const float* sinks, float scale, float* out,
+                                uint32_t n, uint32_t heads, uint32_t dk,
+                                uint32_t dv, float* work, uint64_t work_floats,
+                                hipStream_t stream) {
   if (n == 0) return 0;
   if (dk != kAttnDk || dv != kAttnDv || heads % 4 != 0 ||
       work_floats < hy4_mla_attention_work(n, heads, sel ? n_sel : 0))
     return 1;
-  int32_t* list = nullptr;
-  uint32_t* count = nullptr;
+  const int32_t* list = nullptr;
+  const uint32_t* count = nullptr;
   float* part = work;
   if (sel) {
-    list = reinterpret_cast<int32_t*>(work);
-    count = reinterpret_cast<uint32_t*>(work + (uint64_t)n * n_sel);
-    part = work + ((uint64_t)n * n_sel + n + 63) / 64 * 64;
-    AttnKeyList<<<n, kKeyListThreads, 0, stream>>>(sel, n_sel, pos, list,
-                                                   count);
+    if (sel_count) {
+      list = sel;
+      count = sel_count;
+      part = work + ((uint64_t)n * n_sel + n + 63) / 64 * 64;
+    } else {
+      int32_t* wlist = reinterpret_cast<int32_t*>(work);
+      uint32_t* wcount = reinterpret_cast<uint32_t*>(work + (uint64_t)n * n_sel);
+      part = work + ((uint64_t)n * n_sel + n + 63) / 64 * 64;
+      AttnKeyList<<<n, kKeyListThreads, 0, stream>>>(sel, n_sel, pos, wlist,
+                                                     wcount);
+      list = wlist;
+      count = wcount;
+    }
   }
   const uint32_t max_splits = AttnSplits(heads);
   float* part_ml = part;
@@ -5236,6 +5334,17 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
   MlaCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
       part_ml, part_acc, pos, window, count, sinks, out, heads);
   return Status();
+}
+
+int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
+                      const int32_t* pos, uint32_t window, const int32_t* sel,
+                      uint32_t n_sel, const float* sinks, float scale,
+                      float* out, uint32_t n, uint32_t heads, uint32_t dk,
+                      uint32_t dv, float* work, uint64_t work_floats,
+                      hipStream_t stream) {
+  return hy4_mla_attention_presorted(q, cache, ring, pos, window, sel, nullptr,
+                                     n_sel, sinks, scale, out, n, heads, dk, dv,
+                                     work, work_floats, stream);
 }
 
 uint64_t hy4_dfly_attention_work(uint32_t n, uint32_t heads) {
@@ -5563,6 +5672,21 @@ int hy4_kpool_select(const float* score, const int32_t* n_pool, uint32_t n_pool_
     KpoolSelect<<<n, kBlock, 0, stream>>>((float*)score, n_pool, n_pool_max,
                                           pos, k, kpool, sel, (k + 1) * kpool);
   return Status();
+}
+
+int hy4_kpool_select_sorted(const float* score, const int32_t* n_pool,
+                            uint32_t n_pool_max, const int32_t* pos, uint32_t k,
+                            uint32_t kpool, int32_t* sel, uint32_t* count_out,
+                            uint32_t n, hipStream_t stream) {
+  if (n == 0) return 0;
+  if (k <= kSelMax && count_out != nullptr) {
+    KpoolSelectSorted<<<n, kBlock, 0, stream>>>(
+        score, n_pool, n_pool_max, pos, k, kpool, sel, count_out,
+        (k + 1) * kpool);
+    return Status();
+  }
+  return hy4_kpool_select(score, n_pool, n_pool_max, pos, k, kpool, sel, n,
+                          stream);
 }
 
 int hy4_attn_softmax(float* scores, uint32_t n, uint32_t heads, uint32_t n_keys, int32_t key_pos0,

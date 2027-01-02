@@ -2300,8 +2300,18 @@ bool Session::Attend(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
 
   const std::int32_t* sel = nullptr;
   std::uint32_t n_sel = 0;
+  static const bool skip_keylist = []() {
+    const char* v = std::getenv("HY4_MLA_SKIP_KEYLIST");
+    return !v || v[0] != '0';
+  }();
+  std::uint32_t* presorted_count = nullptr;
+  if (!batched && skip_keylist && c.has_indexer[il] &&
+      c.idx_top_k % c.kpool == 0 && (c.idx_top_k / c.kpool - 1) <= 512) {
+    presorted_count =
+        reinterpret_cast<std::uint32_t*>(s.attn_work + std::size_t{n} * c.idx_top_k);
+  }
   if (c.has_indexer[il] &&
-      !Indexer(il, row0, n, Position(), &sel, &n_sel, error))
+      !Indexer(il, row0, n, Position(), &sel, &n_sel, error, presorted_count))
     return false;
   if (!tap_index_.empty() && tap_index_[il] >= 0) {
     const auto k = static_cast<std::uint32_t>(tap_index_[il]);
@@ -2333,9 +2343,10 @@ bool Session::Attend(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
   } else {
     // Decoding and verify passes: each token over exactly the keys a
     // one-token pass would see.
-    HY4_CHECK(hy4_mla_attention(
+    HY4_CHECK(hy4_mla_attention_presorted(
         s.qfull + std::size_t{row0} * heads * dk, cache_[il], ring_[il], pos,
-        c.is_swa[il] ? c.swa_window : 0, sel, n_sel, l.attn_sinks.f32(), scale,
+        c.is_swa[il] ? c.swa_window : 0, sel, sel ? presorted_count : nullptr,
+        n_sel, l.attn_sinks.f32(), scale,
         s.att + std::size_t{row0} * heads * c.kv_lora, n, heads, dk, c.kv_lora,
         s.attn_work, s.attn_work_floats, st));
   }
@@ -2404,7 +2415,8 @@ bool Session::IndexerProject(std::span<const Rows> parts, std::uint32_t il,
 
 bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
                       std::uint32_t pos0, const std::int32_t** sel,
-                      std::uint32_t* n_sel, std::string* error) {
+                      std::uint32_t* n_sel, std::string* error,
+                      std::uint32_t* sel_count_out) {
   Model& m = *model_;
   const Config& c = m.config_;
   const Layer& l = m.weights_.layers[il];
@@ -2444,9 +2456,15 @@ bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
     HY4_CHECK(hy4_indexer_score(
         s.iq + r * c.idx_heads * d, s.iw + r * c.idx_heads, idx_pooled_[il],
         s.n_pool + r, pools_max, score_, rows, c.idx_heads, d, st));
-    HY4_CHECK(hy4_kpool_select(score_, s.n_pool + r, pools_max, s.pos + r, top,
-                               c.kpool, sel_ + std::size_t{t} * n_sel_row, rows,
-                               st));
+    if (sel_count_out != nullptr) {
+      HY4_CHECK(hy4_kpool_select_sorted(
+          score_, s.n_pool + r, pools_max, s.pos + r, top, c.kpool,
+          sel_ + std::size_t{t} * n_sel_row, sel_count_out + t, rows, st));
+    } else {
+      HY4_CHECK(hy4_kpool_select(score_, s.n_pool + r, pools_max, s.pos + r, top,
+                                 c.kpool, sel_ + std::size_t{t} * n_sel_row, rows,
+                                 st));
+    }
   }
   *sel = sel_;
   *n_sel = (top + 1) * c.kpool;

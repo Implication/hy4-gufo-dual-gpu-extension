@@ -282,6 +282,14 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
                       float* out, uint32_t n, uint32_t heads, uint32_t dk,
                       uint32_t dv, float* work, uint64_t work_floats,
                       hipStream_t stream);
+int hy4_mla_attention_presorted(const float* q, const uint16_t* cache,
+                                uint32_t ring, const int32_t* pos,
+                                uint32_t window, const int32_t* sel,
+                                const uint32_t* sel_count, uint32_t n_sel,
+                                const float* sinks, float scale, float* out,
+                                uint32_t n, uint32_t heads, uint32_t dk,
+                                uint32_t dv, float* work, uint64_t work_floats,
+                                hipStream_t stream);
 
 /* DFly2 block MLA attention: n queries q [n][heads][dk] attend to every valid
  * indexed binary16 cache row sel[j] (0 <= sel[j] <= limit, row sel[j] % ring)
@@ -435,6 +443,10 @@ int hy4_indexer_score(const float* q, const float* w, const float* pooled, const
  * k > 512 the picked scores are overwritten with -inf. */
 int hy4_kpool_select(const float* score, const int32_t* n_pool, uint32_t n_pool_max, const int32_t* pos,
                      uint32_t k, uint32_t kpool, int32_t* sel, uint32_t n, hipStream_t stream);
+int hy4_kpool_select_sorted(const float* score, const int32_t* n_pool,
+                            uint32_t n_pool_max, const int32_t* pos, uint32_t k,
+                            uint32_t kpool, int32_t* sel, uint32_t* count_out,
+                            uint32_t n, hipStream_t stream);
 
 /* Argmax over n rows of `dim` floats. */
 /* Batched attention support (the scores come from a GEMM over every key).

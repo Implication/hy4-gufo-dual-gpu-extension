@@ -540,7 +540,8 @@ private:
   bool Ffn(std::uint32_t il, std::uint32_t n, std::string* error);
   bool Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
                std::uint32_t pos0, const std::int32_t** sel,
-               std::uint32_t* n_sel, std::string* error);
+               std::uint32_t* n_sel, std::string* error,
+               std::uint32_t* sel_count_out = nullptr);
 
   Model* model_;
   std::uint32_t max_context_;
