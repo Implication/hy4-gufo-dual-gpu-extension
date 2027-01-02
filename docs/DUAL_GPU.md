@@ -176,6 +176,8 @@ Everything added by this fork is controlled by environment variables. If you don
 
 ## 6. Benchmarks (Separated by Weight Format)
 
+Before comparing runs, [sample both ends of the enclosure PCIe link during inference](USB4.md). A container swap can leave the card at Gen1 ×4 without changing the reported USB4 rate. The guide separates this effect from HaloTQ return staging and includes matched Q4_K_M results.
+
 ### 6A. Untouched `Q4_K_M` GGUF (`AngelSlim/Hy4.1-flash-GGUF` + `DFly2.1`)
 
 | Milestone / Setup | Ctx | Load | `prose_t1` Dec | `code_cpp` Dec | `code_py` Dec | `ctx_4k` Prefill | `ctx_4k` Dec | Parity vs M1 |

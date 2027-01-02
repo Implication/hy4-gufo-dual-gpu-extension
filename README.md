@@ -30,6 +30,8 @@ Everything below is gated behind `HY4_DUAL_GPU=1` (and individual `HY4_DUAL_*` e
 4. **Halo-Hosted Vision Sidecar (`runtime/hy4_vision.cpp`):** Runs `mmproj-Hy4.1-flash-BF16.gguf` on `halo_dev_` (`gfx1151`, zero discrete-GPU VRAM cost) and stages encoded image embeddings to `core_dev_` via pinned host memory.
 5. **Minimal `Containerfile`:** Builds directly on `ghcr.io/gufo-org/toolboxes/gufo-runtime:latest` (Gufo's minimal Nix runtime—no Ubuntu base layer). *(Native `nix build` outside the container has not been tested on this fork.)*
 
+**Benchmarking over USB4?** [Check the enclosure-to-GPU PCIe link under load](docs/USB4.md). With the same Q4_K_M build and prompts, long-prompt prefill was 19–25% faster at Gen4 ×4 than at Gen1 ×4, even though USB4 reported 40 Gb/s in both cases.
+
 **Tested hardware:** Radeon AI PRO R9700 (`gfx1201`, 32 GiB, 220 W cap) + AMD Strix Halo (`gfx1151`, 128 GiB UMA) over **USB4**. Other RDNA 4 cards may need a smaller hot-expert budget. **The return path matters:** staging Halo results through pinned host memory improved long-prompt prefill by 18.1–18.4% on this USB4 setup, with no meaningful decode change. Both runs used USB4; OCuLink was not tested. See [measurements and opt-in instructions](docs/v0.0.2.md). *(Untested speculative adaptation notes for RDNA 3 discrete GPUs—intended as a starting point for a coding LLM—live in [docs/DUAL_GPU.md](docs/DUAL_GPU.md#7-adapting-for-rdna-3-discrete-gpus-rx-7900-series-untested).)*
 
 ---
