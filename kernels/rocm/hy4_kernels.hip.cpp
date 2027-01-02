@@ -4038,6 +4038,235 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
   }
 }
 
+__global__ void __launch_bounds__(32 * kMlaWaves)
+    MlaDecodeWmmaGfx12(const float* q, const _Float16* cache, uint32_t ring,
+                       const int32_t* pos, uint32_t window, const int32_t* list,
+                       const uint32_t* list_count, uint32_t list_stride,
+                       float scale, float* part_ml, float* part_acc,
+                       uint32_t heads) {
+  __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
+  __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
+  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ int32_t rows[kMlaTile];
+  __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
+
+  const uint32_t split = blockIdx.x;
+  const uint32_t h0 = blockIdx.y * kMlaHeads;
+  const uint32_t t = blockIdx.z;
+  const uint32_t max_splits = AttnSplits(heads);
+  int32_t first;
+  const uint32_t count = AttnKeys(pos, window, list_count, t, &first);
+  const uint32_t keys = AttnSplitKeys(count, max_splits);
+  const uint32_t begin = split * keys;
+  if (begin >= count)
+    return;
+  const uint32_t end = min(count, begin + keys);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid % 32;
+  const uint32_t wave = tid / 32;
+  const uint32_t row = lane % 16;
+  const uint32_t half = lane / 16;
+  const uint32_t hg = (wave / kMlaSplit) * 16;
+  const uint32_t sub = wave % kMlaSplit;
+
+  MlaHalfFrag qa[kMlaQkSteps];
+  {
+    const float* qr = q + ((uint64_t)t * heads + h0 + hg + row) * kMlaDk +
+                      sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+    for (uint32_t s = 0; s < kMlaQkSteps; ++s) {
+#if defined(__GFX12__)
+      const float4 f0 =
+          *reinterpret_cast<const float4*>(qr + s * 16 + 8u * half);
+      const float4 f1 =
+          *reinterpret_cast<const float4*>(qr + s * 16 + 8u * half + 4);
+      const MlaHalf8 h8 = {(_Float16)f0.x, (_Float16)f0.y, (_Float16)f0.z,
+                           (_Float16)f0.w, (_Float16)f1.x, (_Float16)f1.y,
+                           (_Float16)f1.z, (_Float16)f1.w};
+      qa[s] = h8;
+#else
+      const float4 f0 = *reinterpret_cast<const float4*>(qr + s * 16);
+      const float4 f1 = *reinterpret_cast<const float4*>(qr + s * 16 + 4);
+      const float4 f2 = *reinterpret_cast<const float4*>(qr + s * 16 + 8);
+      const float4 f3 = *reinterpret_cast<const float4*>(qr + s * 16 + 12);
+      const MlaHalf16 h16 = {
+          (_Float16)f0.x, (_Float16)f0.y, (_Float16)f0.z, (_Float16)f0.w,
+          (_Float16)f1.x, (_Float16)f1.y, (_Float16)f1.z, (_Float16)f1.w,
+          (_Float16)f2.x, (_Float16)f2.y, (_Float16)f2.z, (_Float16)f2.w,
+          (_Float16)f3.x, (_Float16)f3.y, (_Float16)f3.z, (_Float16)f3.w};
+      qa[s] = h16;
+#endif
+    }
+  }
+  if (tid < kMlaHeads) {
+    m_s[tid] = -INFINITY;
+    l_s[tid] = 0.0f;
+  }
+  MlaFloat8 acc[kMlaPvTiles] = {};
+  const int32_t* lt = list ? list + (uint64_t)t * list_stride : nullptr;
+
+  for (uint32_t j0 = begin; j0 < end; j0 += kMlaTile) {
+    if (tid < kMlaTile) {
+      const uint32_t idx = j0 + tid;
+      if (idx < end) {
+        const int32_t kp = lt ? lt[idx] : first + (int32_t)idx;
+        rows[tid] = (int32_t)((uint32_t)kp % ring);
+      } else {
+        rows[tid] = -1;
+      }
+    }
+    __syncthreads();
+    {
+      constexpr uint32_t kThreads = 32 * kMlaWaves;
+      constexpr uint32_t kGroups = kMlaTile * (kMlaDk / 8) / kThreads;
+      uint4 v[kGroups];
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        const uint32_t r = i / (kMlaDk / 8);
+        const uint32_t c = (i % (kMlaDk / 8)) * 8;
+        const int32_t rr = rows[r];
+        v[g] = rr >= 0
+                   ? *reinterpret_cast<const uint4*>(
+                         cache + (uint64_t)rr * kMlaDk + c)
+                   : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        *reinterpret_cast<uint4*>(kt + i / (kMlaDk / 8) * kMlaKtPitch +
+                                  (i % (kMlaDk / 8)) * 8) = v[g];
+      }
+    }
+    __syncthreads();
+
+    {
+      constexpr uint32_t kB = kMlaTile / 16;
+      MlaFloat8 sc[kB] = {};
+      const _Float16* kr = kt + row * kMlaKtPitch + sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+      for (uint32_t s = 0; s < kMlaQkSteps; ++s)
+#pragma unroll
+        for (uint32_t b = 0; b < kB; ++b)
+          sc[b] = MlaWmma(qa[s],
+                          MlaLoadFrag(kr + b * 16 * kMlaKtPitch + s * 16, half),
+                          sc[b]);
+#pragma unroll
+      for (uint32_t b = 0; b < kB; ++b)
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i)
+          part[sub][hg + MlaWmmaRow(i, half)][b * 16 + row] = sc[b][i];
+    }
+    __syncthreads();
+
+    {
+      constexpr uint32_t kLanes = 8, kKeys = kMlaTile / kLanes;
+      const uint32_t h = tid / kLanes;
+      const uint32_t k0 = tid % kLanes * kKeys;
+      const float m_old = m_s[h];
+      float x[kKeys];
+      float mx = m_old;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        float val = -INFINITY;
+        if (rows[k0 + k] >= 0)
+          val = (part[0][h][k0 + k] + part[1][h][k0 + k] + part[2][h][k0 + k] +
+                 part[3][h][k0 + k]) *
+                scale;
+        x[k] = val;
+        mx = fmaxf(mx, val);
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1)
+        mx = fmaxf(mx, __shfl_xor(mx, o));
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        const float e = x[k] == -INFINITY ? 0.0f : __expf(x[k] - mx);
+        sum += e;
+        probs[h * kMlaProbPitch + k0 + k] = (_Float16)e;
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1)
+        sum += __shfl_xor(sum, o);
+      if (tid % kLanes == 0) {
+        const float alpha = (m_old == -INFINITY || mx == -INFINITY)
+                                ? 0.0f
+                                : __expf(m_old - mx);
+        l_s[h] = l_s[h] * alpha + sum;
+        m_s[h] = mx;
+        alpha_s[h] = alpha;
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float a = alpha_s[hg + MlaWmmaRow(i, half)];
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; ++c)
+        acc[c][i] *= a;
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < kMlaTile / 16; ++b) {
+      const MlaHalfFrag pa =
+          MlaLoadFrag(probs + (hg + row) * kMlaProbPitch + b * 16, half);
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+        const uint32_t d = sub * (kMlaDv / kMlaSplit) + c * 16 + 2 * row;
+#if defined(__GFX12__)
+        uint32_t ev[4], od[4];
+#pragma unroll
+        for (uint32_t k = 0; k < 8; k += 2) {
+          const uint32_t kk = half * 8 + k;
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, ev), acc[c]);
+        acc[c + 1] =
+            MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, od), acc[c + 1]);
+#else
+        uint32_t ev[8], od[8];
+#pragma unroll
+        for (uint32_t k = 0; k < 16; k += 2) {
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
+        acc[c + 1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1]);
+#endif
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid < kMlaHeads) {
+    const uint64_t r = ((uint64_t)t * max_splits + split) * heads + h0 + tid;
+    part_ml[2 * r] = m_s[tid];
+    part_ml[2 * r + 1] = l_s[tid];
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) {
+    const uint32_t h = hg + MlaWmmaRow(i, half);
+    const uint64_t r = ((uint64_t)t * max_splits + split) * heads + h0 + h;
+    float* orow = part_acc + r * kMlaDv + sub * (kMlaDv / kMlaSplit) + 2 * row;
+#pragma unroll
+    for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+      *reinterpret_cast<float2*>(orow + c * 16) =
+          make_float2(acc[c][i], acc[c + 1][i]);
+    }
+  }
+}
+
 // 64-query MlaPrefill: 16 waves (512 threads) = 4 groups of 16 queries x 4
 // dim-splits share each 32-key kt tile in LDS, halving KV loads vs the
 // 32-query kernel.
@@ -4987,10 +5216,23 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
   const uint32_t max_splits = AttnSplits(heads);
   float* part_ml = part;
   float* part_acc = part + (uint64_t)n * max_splits * heads * 2;
-  const uint32_t groups = (heads + kAttnHeadsPerBlock - 1) / kAttnHeadsPerBlock;
-  MlaDecode<<<dim3(max_splits, groups, n), kAttnWarps * 32, 0, stream>>>(
-      q, reinterpret_cast<const _Float16*>(cache), ring, pos, window, list,
-      count, n_sel, scale, part_ml, part_acc, heads);
+  static const bool mla_decode_wmma = []() {
+    const char* v = std::getenv("HY4_MLA_DECODE_WMMA");
+    return !v || v[0] != '0';
+  }();
+  if (mla_decode_wmma && (heads % kMlaHeads == 0) && IsGfx12Device()) {
+    const uint32_t groups = heads / kMlaHeads;
+    MlaDecodeWmmaGfx12<<<dim3(max_splits, groups, n), 32 * kMlaWaves, 0,
+                         stream>>>(
+        q, reinterpret_cast<const _Float16*>(cache), ring, pos, window, list,
+        count, n_sel, scale, part_ml, part_acc, heads);
+  } else {
+    const uint32_t groups =
+        (heads + kAttnHeadsPerBlock - 1) / kAttnHeadsPerBlock;
+    MlaDecode<<<dim3(max_splits, groups, n), kAttnWarps * 32, 0, stream>>>(
+        q, reinterpret_cast<const _Float16*>(cache), ring, pos, window, list,
+        count, n_sel, scale, part_ml, part_acc, heads);
+  }
   MlaCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
       part_ml, part_acc, pos, window, count, sinks, out, heads);
   return Status();
