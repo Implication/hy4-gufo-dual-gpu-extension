@@ -2546,7 +2546,27 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     const std::uint32_t slots = n * used;
     const std::uint32_t ev_slot = il % Model::kDualEventSlots;
     const bool use_hot = m.hot_experts_per_layer_ > 0 && l.hot_map != nullptr;
-    if (use_hot) {
+    static const bool dual_prequant = []() {
+      const char* v = std::getenv("HY4_DUAL_PREQUANT");
+      return !v || v[0] != '0';
+    }();
+    const bool prequant_halo = is_halotq_exps && dual_prequant &&
+                               ex.halotq_scratch != nullptr;
+    if (prequant_halo) {
+      if (!halotq::rocm::HaloTqQuantizeInput(
+              s.latent, nullptr, n, c.n_latent, *ex.halotq_scratch, st))
+        return Fail(error, "hy4: core HaloTQ pre-quantize failed");
+      std::uint32_t* rc =
+          (use_hot && m.route_counts_)
+              ? m.route_counts_ + std::size_t{il} * c.n_expert
+              : nullptr;
+      HY4_CHECK(hy4_split_route_peer_copy_halotq(
+          ex.halotq_scratch->xq, m.halo_halotq_scratch_.xq,
+          n * (c.n_latent / 4U), ex.halotq_scratch->xs,
+          m.halo_halotq_scratch_.xs, n * (c.n_latent / 128U), s.ids, s.route_w,
+          use_hot ? l.hot_map : nullptr, m.core_hot_ids_, m.core_hot_w_,
+          m.halo_ids_, m.halo_route_w_, rc, slots, st));
+    } else if (use_hot) {
       std::uint32_t* rc =
           m.route_counts_ ? m.route_counts_ + std::size_t{il} * c.n_expert
                           : nullptr;
@@ -2575,7 +2595,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
               l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
               m.halo_latent_, m.halo_ids_, m.halo_route_w_, c.swiglu_clamp[il],
               n, used, m.halo_ffn_a_, m.halo_ffn_b_, m.halo_ffn_c_,
-              m.halo_halotq_scratch_, hst, use_hot)) {
+              m.halo_halotq_scratch_, hst, use_hot, prequant_halo)) {
         (void)hipSetDevice(m.core_dev_);
         return Fail(error, "hy4: Halo HaloTQ routed decode failed");
       }
@@ -2694,7 +2714,28 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     const std::uint32_t ev_slot = il % Model::kDualEventSlots;
     const bool use_hot = m.hot_experts_per_layer_ > 0 && l.hot_map != nullptr;
     auto* halo_lat_half = reinterpret_cast<std::uint16_t*>(m.halo_latent_);
-    if (use_hot) {
+    static const bool dual_prequant_pf = []() {
+      const char* v = std::getenv("HY4_DUAL_PREQUANT");
+      return !v || v[0] != '0';
+    }();
+    const bool prequant_halo = is_halotq_exps && dual_prequant_pf &&
+                               ex.halotq_scratch != nullptr;
+    if (prequant_halo) {
+      if (!halotq::rocm::HaloTqQuantizeInput(
+              nullptr, reinterpret_cast<const __half*>(latent_half), n,
+              c.n_latent, *ex.halotq_scratch, st))
+        return Fail(error, "hy4: core HaloTQ prefill pre-quantize failed");
+      std::uint32_t* rc =
+          (use_hot && m.route_counts_)
+              ? m.route_counts_ + std::size_t{il} * c.n_expert
+              : nullptr;
+      HY4_CHECK(hy4_split_route_peer_copy_halotq(
+          ex.halotq_scratch->xq, m.halo_halotq_scratch_.xq,
+          n * (c.n_latent / 4U), ex.halotq_scratch->xs,
+          m.halo_halotq_scratch_.xs, n * (c.n_latent / 128U), s.ids, s.route_w,
+          use_hot ? l.hot_map : nullptr, m.core_hot_ids_, m.core_hot_w_,
+          m.halo_ids_, m.halo_route_w_, rc, slots, st));
+    } else if (use_hot) {
       std::uint32_t* rc =
           m.route_counts_ ? m.route_counts_ + std::size_t{il} * c.n_expert
                           : nullptr;
@@ -2737,7 +2778,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
               m.halo_ffn_a_, m.halo_ffn_c_, m.halo_ffn_a_,
               m.halo_halotq_scratch_, hst,
               reinterpret_cast<__half*>(halo_moe_half),
-              use_hot ? m.halo_ids_ : nullptr)) {
+              use_hot ? m.halo_ids_ : nullptr, prequant_halo)) {
         (void)hipSetDevice(m.core_dev_);
         return Fail(error, "hy4: Halo HaloTQ routed prefill failed");
       }

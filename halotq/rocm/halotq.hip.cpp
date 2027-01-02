@@ -3995,13 +3995,14 @@ bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                      std::uint32_t n, std::uint32_t used, float* ffn_a,
                      float* ffn_b, float* out_slots,
                      const HaloTqScratch& scratch, hipStream_t stream,
-                     bool skip_zero_invalid) {
+                     bool skip_zero_invalid, bool input_ready) {
   if (n == 0 || used == 0 || !ffn_a || gate_w.experts == 0 ||
       gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
       gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
     return false;
   const std::uint32_t slots = n * used;
-  if (!HaloTqQuantizeInput(latent, nullptr, n, gate_w.in, scratch, stream))
+  if (!input_ready &&
+      !HaloTqQuantizeInput(latent, nullptr, n, gate_w.in, scratch, stream))
     return false;
 
   const bool same_gu =
@@ -4175,7 +4176,7 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                       std::uint32_t used, float* ffn_a, float* ffn_b,
                       float* out_slots, const HaloTqScratch& scratch,
                       hipStream_t stream, __half* out_sum_f16,
-                      const std::int32_t* mask_ids) {
+                      const std::int32_t* mask_ids, bool input_ready) {
   if (n == 0 || used == 0 || max_tiles == 0 || gate_w.experts == 0 ||
       gate_w.experts != up_w.experts || gate_w.experts != down_w.experts ||
       gate_w.in != up_w.in || gate_w.out != up_w.out || down_w.in != gate_w.out)
@@ -4196,7 +4197,8 @@ bool HaloTqMoePrefill(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
     }
     if (hipGetLastError() != hipSuccess) return false;
   }
-  if (!HaloTqQuantizeInput(nullptr, latent_f16, n, gate_w.in, scratch, stream))
+  if (!input_ready &&
+      !HaloTqQuantizeInput(nullptr, latent_f16, n, gate_w.in, scratch, stream))
     return false;
 
   const auto* x_i8 = reinterpret_cast<const std::int8_t*>(scratch.xq);

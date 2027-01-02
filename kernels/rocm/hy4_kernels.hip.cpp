@@ -3797,6 +3797,247 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
   }
 }
 
+__global__ void __launch_bounds__(32 * kMlaWaves)
+    DflyAttnWmmaGfx12(const float* q, const _Float16* cache, uint32_t ring,
+                      const int32_t* sel, uint32_t sel_count, int32_t limit,
+                      const float* kva, float scale, float* part_ml,
+                      float* part_acc, uint32_t n, uint32_t heads) {
+  __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
+  __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
+  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ int32_t rows[kMlaTile];
+  __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
+
+  const uint32_t split = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  const uint32_t count = sel_count + (kva != nullptr ? n : 0u);
+  const uint32_t keys = AttnSplitKeys(count, kDflyAttnSplits);
+  const uint32_t begin = split * keys;
+  if (begin >= count)
+    return;
+  const uint32_t end = min(count, begin + keys);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid % 32;
+  const uint32_t wave = tid / 32;
+  const uint32_t row = lane % 16;
+  const uint32_t half = lane / 16;
+  const uint32_t hg = (wave / kMlaSplit) * 16;
+  const uint32_t sub = wave % kMlaSplit;
+
+  MlaHalfFrag qa[kMlaQkSteps];
+  {
+    const float* qr = q + ((uint64_t)t * heads + hg + row) * kMlaDk +
+                      sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+    for (uint32_t s = 0; s < kMlaQkSteps; ++s) {
+#if defined(__GFX12__)
+      const float4 f0 =
+          *reinterpret_cast<const float4*>(qr + s * 16 + 8u * half);
+      const float4 f1 =
+          *reinterpret_cast<const float4*>(qr + s * 16 + 8u * half + 4);
+      const MlaHalf8 h8 = {(_Float16)f0.x, (_Float16)f0.y, (_Float16)f0.z,
+                           (_Float16)f0.w, (_Float16)f1.x, (_Float16)f1.y,
+                           (_Float16)f1.z, (_Float16)f1.w};
+      qa[s] = h8;
+#else
+      const float4 f0 = *reinterpret_cast<const float4*>(qr + s * 16);
+      const float4 f1 = *reinterpret_cast<const float4*>(qr + s * 16 + 4);
+      const float4 f2 = *reinterpret_cast<const float4*>(qr + s * 16 + 8);
+      const float4 f3 = *reinterpret_cast<const float4*>(qr + s * 16 + 12);
+      const MlaHalf16 h16 = {
+          (_Float16)f0.x, (_Float16)f0.y, (_Float16)f0.z, (_Float16)f0.w,
+          (_Float16)f1.x, (_Float16)f1.y, (_Float16)f1.z, (_Float16)f1.w,
+          (_Float16)f2.x, (_Float16)f2.y, (_Float16)f2.z, (_Float16)f2.w,
+          (_Float16)f3.x, (_Float16)f3.y, (_Float16)f3.z, (_Float16)f3.w};
+      qa[s] = h16;
+#endif
+    }
+  }
+  if (tid < kMlaHeads) {
+    m_s[tid] = -INFINITY;
+    l_s[tid] = 0.0f;
+  }
+  MlaFloat8 acc[kMlaPvTiles] = {};
+
+  for (uint32_t j0 = begin; j0 < end; j0 += kMlaTile) {
+    if (tid < kMlaTile) {
+      const uint32_t idx = j0 + tid;
+      if (idx >= end) {
+        rows[tid] = -1;
+      } else if (idx < sel_count) {
+        const int32_t kp = sel[idx];
+        rows[tid] = (kp >= 0 && kp <= limit)
+                        ? (int32_t)((uint32_t)kp % ring)
+                        : -1;
+      } else {
+        const uint32_t k_idx = idx - sel_count;
+        rows[tid] = (k_idx <= t) ? -(2 + (int32_t)k_idx) : -1;
+      }
+    }
+    __syncthreads();
+    {
+      constexpr uint32_t kThreads = 32 * kMlaWaves;
+      constexpr uint32_t kGroups = kMlaTile * (kMlaDk / 8) / kThreads;
+      uint4 v[kGroups];
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        const uint32_t r = i / (kMlaDk / 8);
+        const uint32_t c = (i % (kMlaDk / 8)) * 8;
+        const int32_t rr = rows[r];
+        if (rr >= 0) {
+          v[g] = *reinterpret_cast<const uint4*>(
+              cache + (uint64_t)rr * kMlaDk + c);
+        } else if (rr <= -2) {
+          const uint32_t k_idx = (uint32_t)(-rr - 2);
+          const float* kr = kva + (uint64_t)k_idx * kMlaDk + c;
+          const float4 f0 = *reinterpret_cast<const float4*>(kr);
+          const float4 f1 = *reinterpret_cast<const float4*>(kr + 4);
+          const _Float16 h8[8] = {(_Float16)f0.x, (_Float16)f0.y,
+                                  (_Float16)f0.z, (_Float16)f0.w,
+                                  (_Float16)f1.x, (_Float16)f1.y,
+                                  (_Float16)f1.z, (_Float16)f1.w};
+          v[g] = __builtin_bit_cast(uint4, h8);
+        } else {
+          v[g] = make_uint4(0, 0, 0, 0);
+        }
+      }
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        *reinterpret_cast<uint4*>(kt + i / (kMlaDk / 8) * kMlaKtPitch +
+                                  (i % (kMlaDk / 8)) * 8) = v[g];
+      }
+    }
+    __syncthreads();
+
+    {
+      constexpr uint32_t kB = kMlaTile / 16;
+      MlaFloat8 sc[kB] = {};
+      const _Float16* kr = kt + row * kMlaKtPitch + sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+      for (uint32_t s = 0; s < kMlaQkSteps; ++s)
+#pragma unroll
+        for (uint32_t b = 0; b < kB; ++b)
+          sc[b] = MlaWmma(qa[s],
+                          MlaLoadFrag(kr + b * 16 * kMlaKtPitch + s * 16, half),
+                          sc[b]);
+#pragma unroll
+      for (uint32_t b = 0; b < kB; ++b)
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i)
+          part[sub][hg + MlaWmmaRow(i, half)][b * 16 + row] = sc[b][i];
+    }
+    __syncthreads();
+
+    {
+      constexpr uint32_t kLanes = 8, kKeys = kMlaTile / kLanes;
+      const uint32_t h = tid / kLanes;
+      const uint32_t k0 = tid % kLanes * kKeys;
+      const float m_old = m_s[h];
+      float x[kKeys];
+      float mx = m_old;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        float val = -INFINITY;
+        if (rows[k0 + k] != -1)
+          val = (part[0][h][k0 + k] + part[1][h][k0 + k] + part[2][h][k0 + k] +
+                 part[3][h][k0 + k]) *
+                scale;
+        x[k] = val;
+        mx = fmaxf(mx, val);
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1)
+        mx = fmaxf(mx, __shfl_xor(mx, o));
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        const float e = x[k] == -INFINITY ? 0.0f : __expf(x[k] - mx);
+        sum += e;
+        probs[h * kMlaProbPitch + k0 + k] = (_Float16)e;
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1)
+        sum += __shfl_xor(sum, o);
+      if (tid % kLanes == 0) {
+        const float alpha = (m_old == -INFINITY || mx == -INFINITY)
+                                ? 0.0f
+                                : __expf(m_old - mx);
+        l_s[h] = l_s[h] * alpha + sum;
+        m_s[h] = mx;
+        alpha_s[h] = alpha;
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float a = alpha_s[hg + MlaWmmaRow(i, half)];
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; ++c)
+        acc[c][i] *= a;
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < kMlaTile / 16; ++b) {
+      const MlaHalfFrag pa =
+          MlaLoadFrag(probs + (hg + row) * kMlaProbPitch + b * 16, half);
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+        const uint32_t d = sub * (kMlaDv / kMlaSplit) + c * 16 + 2 * row;
+#if defined(__GFX12__)
+        uint32_t ev[4], od[4];
+#pragma unroll
+        for (uint32_t k = 0; k < 8; k += 2) {
+          const uint32_t kk = half * 8 + k;
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + kk + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, ev), acc[c]);
+        acc[c + 1] =
+            MlaWmma(pa, __builtin_bit_cast(MlaHalfFrag, od), acc[c + 1]);
+#else
+        uint32_t ev[8], od[8];
+#pragma unroll
+        for (uint32_t k = 0; k < 16; k += 2) {
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
+        acc[c + 1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1]);
+#endif
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid < kMlaHeads) {
+    const uint64_t r = ((uint64_t)t * kDflyAttnSplits + split) * heads + tid;
+    part_ml[2 * r] = m_s[tid];
+    part_ml[2 * r + 1] = l_s[tid];
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) {
+    const uint32_t h = hg + MlaWmmaRow(i, half);
+    const uint64_t r = ((uint64_t)t * kDflyAttnSplits + split) * heads + h;
+    float* orow = part_acc + r * kMlaDv + sub * (kMlaDv / kMlaSplit) + 2 * row;
+#pragma unroll
+    for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+      *reinterpret_cast<float2*>(orow + c * 16) =
+          make_float2(acc[c][i], acc[c + 1][i]);
+    }
+  }
+}
+
 // 64-query MlaPrefill: 16 waves (512 threads) = 4 groups of 16 queries x 4
 // dim-splits share each 32-key kt tile in LDS, halving KV loads vs the
 // 32-query kernel.
@@ -4772,12 +5013,22 @@ int hy4_dfly_attention(const float* q, const uint16_t* cache, uint32_t ring,
     return 1;
   float* part_ml = work;
   float* part_acc = work + (uint64_t)n * kDflyAttnSplits * heads * 2;
-  const uint32_t groups =
-      (heads + kDflyAttnHeadsPerBlock - 1) / kDflyAttnHeadsPerBlock;
-  DflyAttnDecode<<<dim3(kDflyAttnSplits, groups, n), kDflyAttnWarps * 32, 0,
-                   stream>>>(q, reinterpret_cast<const _Float16*>(cache), ring,
-                             sel, sel_count, limit, kva, scale, part_ml,
-                             part_acc, n, heads);
+  static const bool dfly_attn_wmma = []() {
+    const char* v = std::getenv("HY4_DFLY_ATTN_WMMA");
+    return !v || v[0] != '0';
+  }();
+  if (dfly_attn_wmma && heads == kMlaHeads && IsGfx12Device()) {
+    DflyAttnWmmaGfx12<<<dim3(kDflyAttnSplits, n), 32 * kMlaWaves, 0, stream>>>(
+        q, reinterpret_cast<const _Float16*>(cache), ring, sel, sel_count,
+        limit, kva, scale, part_ml, part_acc, n, heads);
+  } else {
+    const uint32_t groups =
+        (heads + kDflyAttnHeadsPerBlock - 1) / kDflyAttnHeadsPerBlock;
+    DflyAttnDecode<<<dim3(kDflyAttnSplits, groups, n), kDflyAttnWarps * 32, 0,
+                     stream>>>(q, reinterpret_cast<const _Float16*>(cache),
+                               ring, sel, sel_count, limit, kva, scale,
+                               part_ml, part_acc, n, heads);
+  }
   DflyAttnCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
       part_ml, part_acc, sel_count + (kva != nullptr ? n : 0u), sinks, out,
       heads);
@@ -5515,6 +5766,55 @@ __global__ void SplitRoutePeerCopyKernel(
   }
 }
 
+__global__ void SplitRoutePeerCopyHaloTqKernel(
+    const uint32_t* __restrict__ xq_src, uint32_t* __restrict__ xq_dst,
+    uint32_t xq_words, const float* __restrict__ xs_src,
+    float* __restrict__ xs_dst, uint32_t xs_floats,
+    const int32_t* __restrict__ ids_src, const float* __restrict__ w_src,
+    const int32_t* __restrict__ hot_map, int32_t* __restrict__ core_ids,
+    float* __restrict__ core_w, int32_t* __restrict__ halo_ids,
+    float* __restrict__ halo_w, uint32_t* __restrict__ route_counts,
+    uint32_t slots) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t xq_vecs = xq_words >> 2;
+  const auto* xs4 = reinterpret_cast<const uint4*>(xq_src);
+  auto* xd4 = reinterpret_cast<uint4*>(xq_dst);
+  for (uint32_t i = tid; i < xq_vecs; i += stride) {
+    xd4[i] = xs4[i];
+  }
+  for (uint32_t i = (xq_vecs << 2) + tid; i < xq_words; i += stride) {
+    xq_dst[i] = xq_src[i];
+  }
+  for (uint32_t i = tid; i < xs_floats; i += stride) {
+    xs_dst[i] = xs_src[i];
+  }
+  for (uint32_t i = tid; i < slots; i += stride) {
+    const int32_t id = ids_src[i];
+    const float w = w_src[i];
+    if (route_counts && id >= 0) {
+      atomicAdd(&route_counts[id], 1u);
+    }
+    if (hot_map) {
+      const int32_t local = id >= 0 ? hot_map[id] : -1;
+      if (local >= 0) {
+        core_ids[i] = local;
+        core_w[i] = w;
+        halo_ids[i] = -1;
+        halo_w[i] = 0.0f;
+      } else {
+        core_ids[i] = -1;
+        core_w[i] = 0.0f;
+        halo_ids[i] = id;
+        halo_w[i] = w;
+      }
+    } else {
+      halo_ids[i] = id;
+      halo_w[i] = w;
+    }
+  }
+}
+
 __global__ void DflyMapTokenKernel(const int32_t* best, uint32_t head_rows,
                                    const int32_t* dev_ids, int32_t* prev_out,
                                    int32_t* draft_slot_out) {
@@ -5601,6 +5901,25 @@ int hy4_split_route_peer_copy(const float* lat_src, float* lat_dst,
   SplitRoutePeerCopyKernel<<<blocks, 256, 0, stream>>>(
       lat_src, lat_dst, lat_words, ids_src, w_src, hot_map, core_ids, core_w,
       halo_ids, halo_w, route_counts, slots);
+  return Status();
+}
+
+int hy4_split_route_peer_copy_halotq(
+    const uint32_t* xq_src, uint32_t* xq_dst, uint32_t xq_words,
+    const float* xs_src, float* xs_dst, uint32_t xs_floats,
+    const int32_t* ids_src, const float* w_src, const int32_t* hot_map,
+    int32_t* core_ids, float* core_w, int32_t* halo_ids, float* halo_w,
+    uint32_t* route_counts, uint32_t slots, hipStream_t stream) {
+  uint32_t work = (xq_words >> 2) > slots ? (xq_words >> 2) : slots;
+  if (xs_floats > work) work = xs_floats;
+  uint32_t blocks = (work + 255) / 256;
+  if (blocks == 0)
+    blocks = 1;
+  if (blocks > 64)
+    blocks = 64;
+  SplitRoutePeerCopyHaloTqKernel<<<blocks, 256, 0, stream>>>(
+      xq_src, xq_dst, xq_words, xs_src, xs_dst, xs_floats, ids_src, w_src,
+      hot_map, core_ids, core_w, halo_ids, halo_w, route_counts, slots);
   return Status();
 }
 

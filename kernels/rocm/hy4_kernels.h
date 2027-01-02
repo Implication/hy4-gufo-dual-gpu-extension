@@ -682,6 +682,13 @@ int hy4_split_route_peer_copy(const float* lat_src, float* lat_dst,
                               int32_t* halo_ids, float* halo_w,
                               uint32_t* route_counts, uint32_t slots,
                               hipStream_t stream);
+/* Pre-quantized HaloTQ INT8 (xq + xs) + route split posted-write peer copy. */
+int hy4_split_route_peer_copy_halotq(
+    const uint32_t* xq_src, uint32_t* xq_dst, uint32_t xq_words,
+    const float* xs_src, float* xs_dst, uint32_t xs_floats,
+    const int32_t* ids_src, const float* w_src, const int32_t* hot_map,
+    int32_t* core_ids, float* core_w, int32_t* halo_ids, float* halo_w,
+    uint32_t* route_counts, uint32_t slots, hipStream_t stream);
 /* Masked sum of expert slots: skips any slot s where ids[t*k + s] < 0. */
 int hy4_sum_slots_masked(const float* y, const int32_t* ids, float* out,
                          uint32_t n, uint32_t k, uint32_t dim,
