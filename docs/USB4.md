@@ -71,13 +71,69 @@ During one traced shutdown the first Gen1 sample came about 101 ms after the fir
 
 That places the downshift during teardown, not inside the next model. We did not timestamp the last `/dev/kfd` close. Neither zero compute clients as the trigger nor a longer idle wait as a remedy has been established. The important symptom is **failure to return to Gen4 under load**.
 
-### What helped on this system
+## What we applied on Linux
 
-The operator applied a policy while the link was already at Gen4: keep the bridges awake (`power/control=on`, `d3cold_allowed=0`) and use manual AMD power management with only the two Gen4 entries selected in `pp_dpm_pcie` (indices `1 2` on this card). The operator reported a successful swap. We confirmed the policy readbacks and sustained Gen4 during the benchmark, not persistence across repeated swaps or cold boots. The two changes were not tested independently.
+We made two separate host changes. Neither is part of the HY4 extension or a prerequisite for using it. **The patched Thunderbolt driver was already loaded during the slow Gen1 run.** The later Gen4 result followed a reboot and a PCIe power-policy change. It does not isolate the effect of either change.
 
-Preventing a drop is different from recovering a slow link. A generic high-performance setting and a retrain at the existing target had previously left this system at Gen1. Driver state markers alone are not proof of speed.
+### 1. Thunderbolt driver: Donnerkeule ringfix
 
-This is **not** a portable udev recipe. State indices depend on the card and driver, and PCI IDs can match unrelated ports. Keeping bridges awake can increase idle power. Before any policy trial, record original settings, scope it to the verified device path and plan to remove the override and restore those settings. Do not reset, unbind or unplug a GPU serving inference or a display.
+We used the [thunderbolt-ringfix tools](https://github.com/gufo-org/donnerkeule/tree/main/tools/thunderbolt-ringfix) from [gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule). We installed the patched Linux `thunderbolt` module via DKMS, **not** the host-to-host RDMA stack or a USB4 H2H firmware tweak.
+
+| Patch | Driver problem addressed |
+|---|---|
+| `0001` | Prevent an XDomain response from matching a request that can then be released twice. |
+| `0002` | Flush the AMD host controller's interrupt-status clear so a delayed write cannot erase a later completion. |
+| `0003` | Batch that clear and read-back for eligible rings, then rescan for completions. |
+| `0004` | Unregister unplugged XDomains before removing their domain to avoid stale devices on teardown. |
+
+Upstream's stall and bandwidth tests used **two hosts**, not an eGPU. These patches do not select a PCIe generation. We have not established that they fix this enclosure's boot or link behavior.
+
+**Build and lifecycle.** On CachyOS kernel `7.4.0-6-cachyos-bore` we used upstream's [build-dkms.sh](https://github.com/gufo-org/donnerkeule/blob/main/tools/thunderbolt-ringfix/build-dkms.sh) with the exact kernel release, matching headers and DKMS. It prepares `drivers/thunderbolt`, applies the patches and packages a replacement module. Review the script and patches at a pinned revision before running anything privileged. Use `--out DIR` to inspect the prepared sources first. If the distribution modifies this driver, supply its matching patched sources with `--src` as described upstream. Check module signing, the initramfs and a stock-kernel recovery option before a planned reboot.
+
+After boot, check the **running** driver, not just the installation log:
+
+```nu
+^uname -r
+dkms status -k (^uname -r)
+modinfo -n thunderbolt
+modinfo -F srcversion thunderbolt
+open --raw /sys/module/thunderbolt/srcversion | str trim
+```
+
+Our `thunderbolt-ringfix/7.4.0.2` was installed with the original module archived. The path ended in `updates/dkms/thunderbolt.ko.zst`, not the `extra/` example in the upstream guide. The last two lines matched. A mismatch can mean an older module was loaded at boot; a missing source version makes this check inconclusive.
+
+**Kernel updates:** our package restricts builds to `^7\.4\.0-[^+]*$`. A different base version can silently use the stock driver. Recheck coverage after every kernel update. Review which patches are already upstream and rebuild for the new sources only if needed. Do not force a failed patch or copy a module between kernels.
+
+**Rollback:** during a maintenance window, remove the matching DKMS package using the [upstream undo procedure](https://github.com/gufo-org/donnerkeule/tree/main/tools/thunderbolt-ringfix#install), confirm the stock driver and initramfs are available, reboot and repeat the checks. Do not unload a live GPU's transport driver.
+
+### 2. PCIe power policy: preserve an already-fast link
+
+With both physical ports at Gen4 ×4, the operator installed a local `99-egpu-pcie-gen4.rules` udev policy. Its intent was to keep the physical link fast when the last compute workload exits. This is separate from the driver patches above.
+
+| Target | Event | Settings used here |
+|---|---|---|
+| Root port, ASMedia bridges and AMD switch ports on the eGPU path | PCI add or change | `power/control=on` prevents runtime autosuspend; `d3cold_allowed=0` disallows the deepest off state. |
+| R9700 after `amdgpu` binds | PCI add, bind or change with driver present | Same power settings, then `power_dpm_force_performance_level=manual` and `pp_dpm_pcie` set to `1 2`. |
+
+On this R9700, level 0 reported 2.5 GT/s ×4 and levels 1 and 2 both reported 16 GT/s ×4 at different clocks. **These are table indices, not PCIe generation numbers.** Read the target card's table first. Do not copy indices across devices or match bridges by PCI ID alone: another root port on this machine had the same ID. Restrict any rule to the verified eGPU path. Keeping bridges awake and using manual power management can increase idle power or change other clock behavior.
+
+Read-only checks for the example topology above (replace the addresses; the first command checks rule syntax only):
+
+```nu
+sudo -n udevadm verify /etc/udev/rules.d/99-egpu-pcie-gen4.rules
+print (open --raw /sys/bus/pci/devices/0000:64:00.0/power_dpm_force_performance_level | str trim)
+print (open --raw /sys/bus/pci/devices/0000:64:00.0/pp_dpm_pcie | str trim)
+for b in [0000:61:00.0 0000:62:00.0 0000:64:00.0] {
+    let p = ("/sys/bus/pci/devices" | path join $b)
+    print $b (open --raw ($p | path join power/control) | str trim) (open --raw ($p | path join d3cold_allowed) | str trim)
+}
+```
+
+The operator reported a successful container swap. We verified `on`, `0`, `manual` and both Gen4 markers, then measured 628/628 paired Gen4 samples under inference. Driver markers alone do not prove the link is locked. We did not test the two policy changes independently or verify repeated swaps and cold boots. For a durability test, trace shutdown, the idle gap, the next load and the first long request. A boot-only check can miss a late-attached GPU.
+
+**Prevention is not recovery.** A generic high-performance setting and a retrain at the existing target had previously left this system at Gen1. We have not shown that applying the rule to a stuck Gen1 link recovers it.
+
+**Rollback:** record each device's original policy before changing it. Disable the local override, reload the rules and restore the recorded values during maintenance. Reloading rules alone does not revert live sysfs writes. Verify the readbacks and loaded link again. Do not reset, unbind or unplug a GPU serving inference or a display.
 
 ## Reporting a result
 
